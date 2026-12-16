@@ -2,7 +2,16 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 await import('../content-watcher.js');
-const { classifyVideo, parseAdRemaining } = globalThis.ObsAutoWatcher;
+const { classifyVideo, parseAdRemaining, gateEvent } = globalThis.ObsAutoWatcher;
+
+test('gate: PLAY only when recordable; PAUSE/ENDED dropped for never-recordable elements', () => {
+  assert.equal(gateEvent('PLAY', false, 'recordable'), true);
+  assert.equal(gateEvent('PLAY', false, 'ignored:muted-autoplay'), false);
+  assert.equal(gateEvent('PAUSE', false, 'ignored:muted-autoplay'), false);
+  assert.equal(gateEvent('ENDED', false, 'ignored:tiny'), false);
+  assert.equal(gateEvent('PAUSE', true, 'ignored:tiny'), true); // watched, now tiny (PIP shrink)
+  assert.equal(gateEvent('ENDED', true, 'recordable'), true);
+});
 
 const STRICT = { triggerStrictness: 'STRICT', minClipSec: 30 };
 

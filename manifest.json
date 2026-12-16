@@ -3,7 +3,7 @@
   "name": "OBS Auto Start/Stop Recording",
   "version": "0.1.0",
   "description": "Start and stop OBS Studio recording automatically from browser video playback.",
-  "permissions": ["storage", "notifications", "alarms"],
+  "permissions": ["storage", "notifications", "alarms", "activeTab"],
   "host_permissions": ["<all_urls>"],
   "background": {
     "service_worker": "background.js",

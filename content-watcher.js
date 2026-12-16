@@ -42,22 +42,43 @@
     });
   }
 
-  function track(root, settings, ids) {
+  // PLAY only for currently recordable elements; PAUSE/ENDED only for
+  // elements that were recordable when watched (or still are).
+  function gateEvent(kind, wasRecordable, currentClass) {
+    if (kind === 'PLAY') return currentClass === 'recordable';
+    if (kind === 'PAUSE' || kind === 'ENDED') return !!wasRecordable || currentClass === 'recordable';
+    return true;
+  }
+
+  function track(root, settings, known) {
     var videos = root.tagName === 'VIDEO' ? [root] : Array.from(root.querySelectorAll
       ? root.querySelectorAll('video')
       : []);
     videos.forEach(function (video) {
-      if (ids.has(video)) return;
-      var id = 'v' + (ids.next = (ids.next || 0) + 1);
-      ids.set(video, id);
+      if (known.has(video)) return;
+      var id = 'v' + (track.next = (track.next || 0) + 1);
+      known.set(video, { id: id, rec: false });
       video.addEventListener('play', function () {
         if (classifyVideo(video, settings) !== 'recordable') return;
+        known.get(video).rec = true;
+        send(Object.assign(snapshot(video, id), { event: 'PLAY' }));
+      });
+      video.addEventListener('volumechange', function () {
+        // Muted preview unmuted mid-watch: arm it without needing a new play.
+        if (video.paused || known.get(video).rec) return;
+        if (classifyVideo(video, settings) !== 'recordable') return;
+        known.get(video).rec = true;
         send(Object.assign(snapshot(video, id), { event: 'PLAY' }));
       });
       video.addEventListener('pause', function () {
+        var entry = known.get(video);
+        if (!gateEvent('PAUSE', entry && entry.rec, classifyVideo(video, settings))) return;
         send(Object.assign(snapshot(video, id), { event: 'PAUSE' }));
       });
       video.addEventListener('ended', function () {
+        var entry = known.get(video);
+        if (!gateEvent('ENDED', entry && entry.rec, classifyVideo(video, settings))) return;
+        known.delete(video);
         send(Object.assign(snapshot(video, id), { event: 'ENDED' }));
       });
     });
@@ -99,12 +120,12 @@
   }
 
   function boot(settings) {
-    var ids = new WeakMap();
-    track(document, settings, ids);
+    var known = new WeakMap();
+    track(document, settings, known);
     new MutationObserver(function (muts) {
       muts.forEach(function (m) {
         m.addedNodes.forEach(function (n) {
-          if (n.nodeType === 1) track(n, settings, ids);
+          if (n.nodeType === 1) track(n, settings, known);
         });
       });
     }).observe(document.documentElement, { childList: true, subtree: true });
@@ -153,6 +174,6 @@
     }
   }
 
-  globalThis.ObsAutoWatcher = { classifyVideo: classifyVideo, parseAdRemaining: parseAdRemaining, init: init };
+  globalThis.ObsAutoWatcher = { classifyVideo: classifyVideo, parseAdRemaining: parseAdRemaining, gateEvent: gateEvent, init: init };
   if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.sendMessage) init();
 })();

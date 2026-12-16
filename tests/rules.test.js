@@ -1,6 +1,28 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { decide, reduce, initialState } from '../rules.js';
+import { decide, reduce, initialState, tabVideoKey, keysForTab } from '../rules.js';
+
+test('same-tab second video keeps recording when first ends', () => {
+  let st = { ...initialState(), phase: 'RECORDING', owned: true };
+  st = reduce(st, { action: 'NONE' }, { kind: 'PLAY', tabId: 'a', videoId: 'v1' }, 0);
+  st = reduce(st, { action: 'NONE' }, { kind: 'PLAY', tabId: 'a', videoId: 'v2' }, 0);
+  assert.equal(decide(st, { kind: 'ENDED', tabId: 'a', videoId: 'v1' }, S(), 0).action, 'NONE');
+  st = reduce(st, { action: 'NONE' }, { kind: 'ENDED', tabId: 'a', videoId: 'v1' }, 0);
+  assert.deepEqual(st.playingTabs, { [tabVideoKey('a', 'v2')]: 1 });
+  assert.deepEqual(keysForTab(st.playingTabs, 'a'), [tabVideoKey('a', 'v2')]);
+});
+
+test('abandoned tab clears all its videos and follows WAIT_X', () => {
+  let st = { ...initialState(), phase: 'RECORDING', owned: true };
+  st = reduce(st, { action: 'NONE' }, { kind: 'PLAY', tabId: 'a', videoId: 'v1' }, 0);
+  st = reduce(st, { action: 'NONE' }, { kind: 'PLAY', tabId: 'a', videoId: 'v2' }, 0);
+  const ev = { kind: 'PAUSE', tabId: 'a', abandoned: true };
+  const d = decide(st, ev, S(), 0);
+  assert.equal(d.action, 'SCHEDULE');
+  assert.equal(d.timer, 'PAUSE');
+  st = reduce(st, d, ev, 0);
+  assert.deepEqual(st.playingTabs, {});
+});
 
 const S = () => ({
   masterMode: 'AUTO',
@@ -16,9 +38,9 @@ const S = () => ({
   oneOnlyRearmMin: 5,
 });
 
-const PLAY = (tabId, recordingNow = false) => ({ kind: 'PLAY', tabId, recordingNow });
-const PAUSE = (tabId) => ({ kind: 'PAUSE', tabId, recordingNow: true });
-const ENDED = (tabId) => ({ kind: 'ENDED', tabId });
+const PLAY = (tabId, recordingNow = false) => ({ kind: 'PLAY', tabId, videoId: 'v1', recordingNow });
+const PAUSE = (tabId) => ({ kind: 'PAUSE', tabId, videoId: 'v1', recordingNow: true });
+const ENDED = (tabId) => ({ kind: 'ENDED', tabId, videoId: 'v1' });
 
 test('PLAY from idle starts recording', () => {
   const d = decide(initialState(), PLAY('a'), S(), 0);
@@ -31,7 +53,7 @@ test('PLAY while OFF does nothing', () => {
 });
 
 test('WAIT_X boundary: resume at 29s keeps, expiry at 31s stops', () => {
-  let st = { ...initialState(), phase: 'RECORDING', owned: true, playingTabs: { a: 1 } };
+  let st = { ...initialState(), phase: 'RECORDING', owned: true, playingTabs: { [tabVideoKey('a', 'v1')]: 1 } };
   const dPause = decide(st, PAUSE('a'), S(), 0);
   assert.equal(dPause.action, 'SCHEDULE');
   assert.equal(dPause.timer, 'PAUSE');
@@ -41,7 +63,7 @@ test('WAIT_X boundary: resume at 29s keeps, expiry at 31s stops', () => {
   assert.deepEqual(st.playingTabs, {});
 
   // resume before grace ends: already recording -> keep going
-  st = { ...st, playingTabs: { a: 1 } };
+  st = { ...st, playingTabs: { [tabVideoKey('a', 'v1')]: 1 } };
   assert.equal(decide(st, PLAY('a', true), S(), 29_000).action, 'NONE');
 
   // grace expires with nothing playing -> stop
@@ -74,7 +96,7 @@ test('ONE_ONLY stops at true end and ignores replays until re-arm', () => {
 });
 
 test('ad pause delayed 2s, resume when remaining <= 2s', () => {
-  const st = { ...initialState(), phase: 'RECORDING', owned: true, playingTabs: { a: 1 } };
+  const st = { ...initialState(), phase: 'RECORDING', owned: true, playingTabs: { [tabVideoKey('a', 'v1')]: 1 } };
   const dAd = decide(st, { kind: 'AD_START' }, S(), 0);
   assert.equal(dAd.action, 'SCHEDULE');
   assert.equal(dAd.timer, 'AD_PAUSE');
@@ -106,12 +128,12 @@ test('PROMPT asks, timeout auto-keeps', () => {
 });
 
 test('ENDED in one tab never stops while another tab plays', () => {
-  const st = { ...initialState(), phase: 'RECORDING', owned: true, playingTabs: { a: 1, b: 1 } };
+  const st = { ...initialState(), phase: 'RECORDING', owned: true, playingTabs: { [tabVideoKey('a', 'v1')]: 1, [tabVideoKey('b', 'v1')]: 1 } };
   assert.equal(decide(st, ENDED('a'), S(), 0).action, 'NONE');
   assert.equal(decide(st, PAUSE('a'), S(), 0).action, 'NONE');
 });
 
 test('MAXFILE_DUE restarts an owned recording', () => {
-  const st = { ...initialState(), phase: 'RECORDING', owned: true, playingTabs: { a: 1 } };
+  const st = { ...initialState(), phase: 'RECORDING', owned: true, playingTabs: { [tabVideoKey('a', 'v1')]: 1 } };
   assert.equal(decide(st, { kind: 'MAXFILE_DUE' }, S(), 0).action, 'RESTART');
 });

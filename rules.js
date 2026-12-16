@@ -16,9 +16,25 @@ export function initialState() {
   };
 }
 
+// playingTabs keys are tabId|videoId so two videos in one tab stay distinct.
+export function tabVideoKey(tabId, videoId) {
+  return `${tabId}|${videoId ?? ''}`;
+}
+
+export function keysForTab(tabs, tabId) {
+  const prefix = `${tabId}|`;
+  return Object.keys(tabs).filter((k) => k.startsWith(prefix));
+}
+
+function withoutVideo(tabs, tabId, videoId) {
+  const next = { ...tabs };
+  delete next[tabVideoKey(tabId, videoId)];
+  return next;
+}
+
 function withoutTab(tabs, tabId) {
   const next = { ...tabs };
-  delete next[tabId];
+  for (const k of keysForTab(next, tabId)) delete next[k];
   return next;
 }
 
@@ -43,7 +59,10 @@ export function decide(state, event, s, nowMs) {
     }
 
     case 'PAUSE': {
-      if (!nonePlaying(withoutTab(state.playingTabs, event.tabId))) return { action: 'NONE' };
+      const after = event.abandoned
+        ? withoutTab(state.playingTabs, event.tabId)
+        : withoutVideo(state.playingTabs, event.tabId, event.videoId);
+      if (!nonePlaying(after)) return { action: 'NONE' };
       if (state.phase !== 'RECORDING' || !state.owned) return { action: 'NONE' };
       const mode = event.abandoned && s.pauseMode === 'PROMPT' ? 'WAIT_X' : s.pauseMode;
       switch (mode) {
@@ -55,7 +74,7 @@ export function decide(state, event, s, nowMs) {
     }
 
     case 'ENDED': {
-      if (!nonePlaying(withoutTab(state.playingTabs, event.tabId))) return { action: 'NONE' };
+      if (!nonePlaying(withoutVideo(state.playingTabs, event.tabId, event.videoId))) return { action: 'NONE' };
       if (state.phase !== 'RECORDING' || !state.owned) return { action: 'NONE' };
       if (s.endScope === 'ONE_ONLY') return { action: 'STOP' };
       return { action: 'SCHEDULE', timer: 'GAP', delayMs: s.gapWindowSec * 1000 };
@@ -114,11 +133,18 @@ export function reduce(state, decision, event, nowMs, settings) {
   const next = { ...state, playingTabs: { ...state.playingTabs } };
   if (event) {
     if (event.kind === 'PLAY' && event.tabId) {
-      next.playingTabs[event.tabId] = 1;
+      next.playingTabs[tabVideoKey(event.tabId, event.videoId)] = 1;
       if (event.recordingNow && !next.owned && next.phase !== 'RECORDING') next.foreign = true;
     }
-    if ((event.kind === 'PAUSE' || event.kind === 'ENDED') && event.tabId) {
-      delete next.playingTabs[event.tabId];
+    if (event.kind === 'PAUSE' && event.tabId) {
+      if (event.abandoned) {
+        for (const k of keysForTab(next.playingTabs, event.tabId)) delete next.playingTabs[k];
+      } else {
+        delete next.playingTabs[tabVideoKey(event.tabId, event.videoId)];
+      }
+    }
+    if (event.kind === 'ENDED' && event.tabId) {
+      delete next.playingTabs[tabVideoKey(event.tabId, event.videoId)];
     }
     if (event.kind === 'ENDED') next.lastEndMs = nowMs;
     if (event.kind === 'AD_START') next.adActive = true;

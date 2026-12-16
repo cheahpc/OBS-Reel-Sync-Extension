@@ -2,7 +2,7 @@
 // alarms, ownership, dry-run. Pure logic lives in createController(deps) so
 // node --test can drive it with fakes; real Chrome wiring is at the bottom.
 import { getSettings } from './settings.js';
-import { decide, reduce, initialState } from './rules.js';
+import { decide, reduce, initialState, keysForTab } from './rules.js';
 import { ObsClient } from './obs-client.js';
 
 const ALARM_NAMES = ['PAUSE', 'GAP', 'PROMPT_TIMEOUT', 'AD_PAUSE', 'MAXFILE', 'POLL'];
@@ -16,9 +16,9 @@ const SYNTHETIC = {
 
 function toRuleEvent(msg, tabId) {
   switch (msg.event) {
-    case 'PLAY': return { kind: 'PLAY', tabId };
-    case 'PAUSE': return { kind: 'PAUSE', tabId, abandoned: !!msg.abandoned };
-    case 'ENDED': return { kind: 'ENDED', tabId };
+    case 'PLAY': return { kind: 'PLAY', tabId, videoId: msg.videoId };
+    case 'PAUSE': return { kind: 'PAUSE', tabId, videoId: msg.videoId, abandoned: !!msg.abandoned };
+    case 'ENDED': return { kind: 'ENDED', tabId, videoId: msg.videoId };
     case 'AD_START': return { kind: 'AD_START' };
     case 'AD_END': return { kind: 'AD_END' };
     case 'AD_TICK': return { kind: 'AD_TICK', remainingSec: msg.remainingSec ?? null };
@@ -28,8 +28,10 @@ function toRuleEvent(msg, tabId) {
 
 export function createController(deps) {
   const now = deps.now ?? Date.now;
+  const freshState = () => ({ ...initialState(), startExpect: false, pausedByUs: false });
+
   const ctl = {
-    state: { ...initialState(), startExpect: false },
+    state: freshState(),
     lastStatus: { connected: false, recording: false, paused: false },
     dryLog: [],
     _client: null,
@@ -94,6 +96,24 @@ export function createController(deps) {
 
     _clearTimers(names) {
       for (const n of names) deps.alarms.clear(n);
+    },
+
+    _closePrompt() {
+      if (this._promptId) {
+        deps.notify.close(this._promptId);
+        this._promptId = null;
+      }
+      this.state = { ...this.state, promptOpen: false };
+    },
+
+    async handleTabRemoved(tabId) {
+      const s = await this._settings();
+      if (s.masterMode === 'OFF') return;
+      const id = String(tabId);
+      if (keysForTab(this.state.playingTabs, id).length === 0) return;
+      const event = { kind: 'PAUSE', tabId: id, abandoned: true };
+      const decision = decide(this.state, event, s, now());
+      await this._execute(decision, event, s);
     },
 
     _scheduleMaxFile(s) {
@@ -164,6 +184,17 @@ export function createController(deps) {
 
     async _execute(decision, event, s) {
       const dry = this._dry(s);
+      // Stale-timer hygiene follows the event, not the decision: a resume
+      // PLAY cancels pause/gap waits (and a pending prompt); a true ENDED
+      // cancels a pending pause wait; AD_END cancels a pending ad pause.
+      if (event.kind === 'PLAY') {
+        this._clearTimers(['PAUSE', 'GAP', 'PROMPT_TIMEOUT']);
+        this._closePrompt();
+      } else if (event.kind === 'ENDED') {
+        this._clearTimers(['PAUSE']);
+      } else if (event.kind === 'AD_END') {
+        this._clearTimers(['AD_PAUSE']);
+      }
       switch (decision.action) {
         case 'START': {
           this.state = reduce(this.state, decision, event, now(), s);
@@ -175,13 +206,13 @@ export function createController(deps) {
             try {
               const r = await client.startRecord();
               if (!r.queued) {
-                this.state = { ...this.state, owned: true };
+                this.state = { ...this.state, owned: true, pausedByUs: false };
                 this._scheduleMaxFile(s);
               } else {
                 this.state = { ...this.state, startExpect: true };
               }
             } catch (e) {
-              this.state = { ...initialState() };
+              this.state = freshState();
               deps.notify.show({ title: 'OBS Auto Record: start failed', message: String(e?.message ?? e), buttons: [] });
             }
           }
@@ -200,15 +231,17 @@ export function createController(deps) {
           this.state = reduce(this.state, decision, event, now(), s);
           if (dry) {
             this._log({ event: event.kind, decision: 'WOULD-PAUSE recording (ad)' });
+            this.state = { ...this.state, pausedByUs: true };
           } else {
             try {
               await this._clientFor(s).pauseRecord();
+              this.state = { ...this.state, pausedByUs: true };
             } catch (e) {
               if (e?.code === 'OBS_PAUSE_UNSUPPORTED') {
                 // Fall back to stop now, restart on ad end.
                 this._splitAd = true;
                 await this._doStop(s, decision);
-                this.state = { ...this.state, phase: 'RECORD_PAUSED', owned: true };
+                this.state = { ...this.state, phase: 'RECORD_PAUSED', owned: false, pausedByUs: false };
               } else {
                 deps.notify.show({ title: 'OBS Auto Record: pause failed', message: String(e?.message ?? e), buttons: [] });
               }
@@ -217,7 +250,7 @@ export function createController(deps) {
           break;
         }
         case 'RESUME': {
-          this.state = reduce(this.state, decision, event, now(), s);
+          this.state = { ...reduce(this.state, decision, event, now(), s), pausedByUs: false };
           this._clearTimers(['AD_PAUSE']);
           if (dry) {
             this._log({ event: event.kind, decision: 'WOULD-RESUME recording' });
@@ -273,7 +306,7 @@ export function createController(deps) {
               this.state = { ...this.state, phase: 'RECORDING', owned: true, recordStartMs: now() };
               this._scheduleMaxFile(s);
             } catch (e) {
-              this.state = { ...initialState() };
+              this.state = freshState();
             }
           }
           break;
@@ -292,7 +325,7 @@ export function createController(deps) {
         deps.notify.close(this._promptId);
         this._promptId = null;
       }
-      this.state = { ...this.state, startExpect: false };
+      this.state = { ...this.state, startExpect: false, pausedByUs: false };
       const client = this._client;
       if (!client) return;
       try {
@@ -323,7 +356,9 @@ export function createController(deps) {
         return; // OBS gone; reconnect loop owns recovery
       }
       this.lastStatus = st;
-      if (st.recording && this.state.startExpect) {
+      if (this._splitAd) {
+        // Mid ad-split fallback: our own stop/start is in flight; ignore.
+      } else if (st.recording && this.state.startExpect) {
         // Our queued start landed while offline.
         this.state = { ...this.state, owned: true, startExpect: false };
         this._scheduleMaxFile(s);
@@ -332,10 +367,18 @@ export function createController(deps) {
         this.state = { ...this.state, foreign: true };
       } else if (!st.recording && this.state.owned) {
         // Stopped in OBS by hand: human wins, step back.
-        this.state = { ...initialState() };
+        this.state = freshState();
         deps.notify.show({
           title: 'OBS Auto Record: you took over',
           message: 'Recording was stopped in OBS. Automation stepped back.',
+          buttons: [],
+        });
+      } else if (st.paused && this.state.owned && !this.state.pausedByUs) {
+        // Paused in OBS by hand: human wins, step back.
+        this.state = freshState();
+        deps.notify.show({
+          title: 'OBS Auto Record: you took over',
+          message: 'Recording was paused in OBS. Automation stepped back.',
           buttons: [],
         });
       }
@@ -368,7 +411,9 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.id) {
         url,
         password,
         onEvent: (e) => {
-          if (e.type === 'obs-disconnected') {
+          if (e.type === 'record-state') {
+            void controller.handleAlarm('POLL'); // re-read status, catch manual changes
+          } else if (e.type === 'obs-disconnected') {
             chrome.notifications.create('obs-down', {
               type: 'basic',
               iconUrl: 'icons/icon128.png',
@@ -410,6 +455,13 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.id) {
   chrome.notifications.onButtonClicked.addListener((id, index) => {
     void controller.handleNotificationButton(id, index);
   });
+  // Tab closed (or discarded) without a pagehide message: treat its videos
+  // as abandoned under the pause rule. Needs no extra permission.
+  if (chrome.tabs?.onRemoved) {
+    chrome.tabs.onRemoved.addListener((tabId) => {
+      void controller.handleTabRemoved(tabId);
+    });
+  }
   // Recurring status poll (one-shot chain; 5s cadence, fail-safe toward KEEP).
   chrome.alarms.create('POLL', { when: Date.now() + 5000 });
   const repoll = (alarm) => {

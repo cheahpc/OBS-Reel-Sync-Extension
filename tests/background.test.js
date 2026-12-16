@@ -26,8 +26,9 @@ function fakes(settingsOverrides = {}, statusSeed = { connected: true, recording
   let created = 0;
   const alarms = {
     setCalls: [],
+    cleared: [],
     set(name, delayMs) { this.setCalls.push([name, delayMs]); },
-    clear() {},
+    clear(name) { this.cleared.push(name); },
   };
   const notify = { shown: [], closed: [], show(opts) { this.shown.push(opts); return `n${this.shown.length}`; }, close(id) { this.closed.push(id); } };
   const log = [];
@@ -73,6 +74,55 @@ test('owned recording stops after true end and gap expiry', async () => {
   await ctl.handleAlarm('GAP');
   assert.ok(client.calls.includes('StopRecord'));
   assert.equal(ctl.state.phase, 'IDLE');
+});
+
+test('closed tab follows abandoned pause rule then stops', async () => {
+  const { ctl, client, alarms } = fakes();
+  await ctl.handleMessage({ type: 'OBS-AUTO', event: 'PLAY', videoId: 'v1' }, { tabId: 7 });
+  assert.equal(ctl.state.owned, true);
+
+  await ctl.handleTabRemoved(7); // no pagehide received
+  assert.ok(alarms.setCalls.some(([n]) => n === 'PAUSE'));
+  assert.equal(ctl.state.phase, 'RECORDING');
+
+  await ctl.handleAlarm('PAUSE');
+  assert.ok(client.calls.includes('StopRecord'));
+  assert.equal(ctl.state.phase, 'IDLE');
+});
+
+test('manual pause in OBS disarms, own ad-pause does not', async () => {
+  const { ctl, notify, client } = fakes();
+  await ctl.handleMessage({ type: 'OBS-AUTO', event: 'PLAY', videoId: 'v1' }, { tabId: 7 });
+  client.status.paused = true; // human pressed pause in OBS
+  await ctl.handleAlarm('POLL');
+  assert.equal(ctl.state.phase, 'IDLE');
+  assert.equal(notify.shown.length, 1);
+
+  const fx2 = fakes();
+  await fx2.ctl.handleMessage({ type: 'OBS-AUTO', event: 'PLAY', videoId: 'v1' }, { tabId: 7 });
+  await fx2.ctl.handleMessage({ type: 'OBS-AUTO', event: 'AD_START' }, { tabId: 7 });
+  await fx2.ctl.handleAlarm('AD_PAUSE'); // own pause
+  fx2.client.status.paused = true;
+  await fx2.ctl.handleAlarm('POLL');
+  assert.equal(fx2.ctl.state.phase, 'RECORD_PAUSED');
+  assert.equal(fx2.notify.shown.length, 0);
+});
+
+test('resume PLAY clears pending pause alarm; ENDED clears pause and schedules gap', async () => {
+  const { ctl, alarms } = fakes();
+  await ctl.handleMessage({ type: 'OBS-AUTO', event: 'PLAY', videoId: 'v1' }, { tabId: 7 });
+  alarms.cleared.length = 0; // ignore START-time clears; resume PLAY must clear again
+  await ctl.handleMessage({ type: 'OBS-AUTO', event: 'PAUSE', videoId: 'v1' }, { tabId: 7 });
+  assert.ok(alarms.setCalls.some(([n]) => n === 'PAUSE'));
+
+  await ctl.handleMessage({ type: 'OBS-AUTO', event: 'PLAY', videoId: 'v1' }, { tabId: 7 });
+  assert.ok(alarms.cleared.includes('PAUSE'));
+
+  alarms.cleared.length = 0;
+  await ctl.handleMessage({ type: 'OBS-AUTO', event: 'PAUSE', videoId: 'v1' }, { tabId: 7 });
+  await ctl.handleMessage({ type: 'OBS-AUTO', event: 'ENDED', videoId: 'v1' }, { tabId: 7 });
+  assert.ok(alarms.cleared.includes('PAUSE'));
+  assert.ok(alarms.setCalls.some(([n]) => n === 'GAP'));
 });
 
 test('PROMPT notifies, Keep keeps, Stop stops', async () => {
