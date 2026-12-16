@@ -2,10 +2,40 @@
 <html>
   <head>
     <meta charset="utf-8" />
-    <title>OBS Auto Record Test Page</title>
+    <title>OBS Auto Record — Dry-run Test Page</title>
+    <style>
+      body { font-family: sans-serif; max-width: 760px; margin: 1em auto; padding: 0 1em; }
+      #stage { position: relative; background: #000; }
+      #v { width: 100%; display: block; }
+      #playOverlay {
+        position: absolute; inset: 0; display: flex;
+        align-items: center; justify-content: center; background: rgba(0,0,0,0.55);
+      }
+      #playOverlay[hidden] { display: none; }
+      #playOverlay button { font-size: 1.2em; padding: 0.6em 1.2em; }
+      .toolbar button { margin: 0.4em 0.4em 0.4em 0; }
+      pre { background: #111; color: #ddd; padding: 0.6em; height: 180px; overflow: auto; }
+      .ad-showing { background: #ffef9f; padding: 0.4em; margin-top: 0.5em; }
+    </style>
   </head>
   <body>
-    <!-- TODO(Task 8): Play overlay, random video, 4:00 cap, Simulate Ad / Next / Reset, event + dry-run log. -->
+    <h1>Dry-run test page</h1>
+    <p>Press play to arm the test. Nothing here touches OBS unless master mode is AUTO.</p>
+    <div id="stage">
+      <video id="v" controls preload="auto"></video>
+      <div id="playOverlay"><button type="button">▶ Press play to arm test</button></div>
+    </div>
+    <div id="adSlot"></div>
+    <div class="toolbar">
+      <button id="adBtn" type="button">Simulate Ad</button>
+      <button id="nextBtn" type="button">Next (playlist gap demo)</button>
+      <button id="endBtn" type="button">Simulate end</button>
+      <button id="resetBtn" type="button">Reset (re-arm)</button>
+    </div>
+    <h2>Video events (this page)</h2>
+    <pre id="evlog"></pre>
+    <h2>Automation decisions (background)</h2>
+    <pre id="bglog">waiting for status…</pre>
     <script src="test-page.js"></script>
   </body>
 </html>

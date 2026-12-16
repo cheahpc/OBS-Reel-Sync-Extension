@@ -116,7 +116,25 @@
     });
   }
 
+  // Test-page bridge (top frame only): page <-> background relay for
+  // STATUS polling and REARM, so test-page.html can drive the real path.
+  function pageRelay() {
+    window.addEventListener('message', function (e) {
+      if (e.source !== window || !e.data || e.data.type !== 'OBS-AUTO-PAGE') return;
+      if (e.data.action === 'REARM') {
+        send({ type: 'OBS-AUTO-REARM' });
+      } else if (e.data.action === 'STATUS') {
+        try {
+          chrome.runtime.sendMessage({ type: 'OBS-AUTO-STATUS' }, function (res) {
+            window.postMessage({ type: 'OBS-AUTO-PAGE-STATUS', payload: res || null }, '*');
+          });
+        } catch (err) { /* background asleep; page shows fallback */ }
+      }
+    });
+  }
+
   function init() {
+    if (typeof window !== 'undefined' && window.top === window) pageRelay();
     var done = false;
     function start(settings) {
       if (done) return;
