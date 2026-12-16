@@ -1,9 +1,115 @@
-// TODO(Task 3): video detection, STRICT filter, OBS-AUTO messages.
+// Watches <video> playback and reports OBS-AUTO events to background.
+// Classic script (manifest content scripts take no type:module).
 (function () {
   'use strict';
-  function init() {
-    // Watches <video> elements and reports PLAY/PAUSE/ENDED/AD_* to background.
+
+  var MIN_VISIBLE_W = 200;
+
+  // Pure filter. el: {muted, autoplay, videoWidth|clientWidth|width, duration}.
+  function classifyVideo(el, settings) {
+    var s = settings || { triggerStrictness: 'STRICT', minClipSec: 30 };
+    if (s.triggerStrictness !== 'STRICT') return 'recordable';
+    if (el.muted && el.autoplay) return 'ignored:muted-autoplay';
+    var w = el.videoWidth || el.clientWidth || el.width || 0;
+    if (w && w < MIN_VISIBLE_W) return 'ignored:tiny';
+    var d = el.duration;
+    if (Number.isFinite(d) && d < (s.minClipSec == null ? 30 : s.minClipSec)) return 'ignored:short';
+    return 'recordable';
   }
-  globalThis.ObsAutoWatcher = { init };
+
+  function snapshot(video, id) {
+    return {
+      type: 'OBS-AUTO',
+      videoId: id,
+      currentTime: video.currentTime || 0,
+      duration: video.duration,
+      audible: !video.muted && video.volume > 0,
+      width: video.videoWidth || video.clientWidth || 0,
+    };
+  }
+
+  function send(msg) {
+    try {
+      chrome.runtime.sendMessage(msg);
+    } catch (e) {
+      /* extension context gone; ignore */
+    }
+  }
+
+  function hostBlocked(host, list) {
+    return (list || []).some(function (b) {
+      return host === b || host.endsWith('.' + b);
+    });
+  }
+
+  function track(root, settings, ids) {
+    var videos = root.tagName === 'VIDEO' ? [root] : Array.from(root.querySelectorAll
+      ? root.querySelectorAll('video')
+      : []);
+    videos.forEach(function (video) {
+      if (ids.has(video)) return;
+      var id = 'v' + (ids.next = (ids.next || 0) + 1);
+      ids.set(video, id);
+      video.addEventListener('play', function () {
+        if (classifyVideo(video, settings) !== 'recordable') return;
+        send(Object.assign(snapshot(video, id), { event: 'PLAY' }));
+      });
+      video.addEventListener('pause', function () {
+        send(Object.assign(snapshot(video, id), { event: 'PAUSE' }));
+      });
+      video.addEventListener('ended', function () {
+        send(Object.assign(snapshot(video, id), { event: 'ENDED' }));
+      });
+    });
+  }
+
+  function watchAds(reportAd) {
+    var showing = document.querySelector('.ad-showing') !== null;
+    new MutationObserver(function () {
+      var now = document.querySelector('.ad-showing') !== null;
+      if (now === showing) return;
+      showing = now;
+      reportAd(now ? 'AD_START' : 'AD_END');
+    }).observe(document.documentElement, { attributes: true, attributeFilter: ['class'], subtree: true });
+  }
+
+  function boot(settings) {
+    var ids = new WeakMap();
+    track(document, settings, ids);
+    new MutationObserver(function (muts) {
+      muts.forEach(function (m) {
+        m.addedNodes.forEach(function (n) {
+          if (n.nodeType === 1) track(n, settings, ids);
+        });
+      });
+    }).observe(document.documentElement, { childList: true, subtree: true });
+    watchAds(function (event) {
+      send({ type: 'OBS-AUTO', event: event, videoId: 'ad', currentTime: 0, duration: NaN });
+    });
+    window.addEventListener('pagehide', function () {
+      send({ type: 'OBS-AUTO', event: 'PAUSE', videoId: 'page', currentTime: 0, duration: NaN, abandoned: true });
+    });
+  }
+
+  function init() {
+    var done = false;
+    function start(settings) {
+      if (done) return;
+      done = true;
+      if (hostBlocked(location.hostname, settings && settings.siteBlocklist)) return;
+      boot(settings);
+    }
+    try {
+      chrome.runtime.sendMessage(
+        { type: 'OBS-AUTO-GET-SETTINGS' },
+        function (settings) { start(settings || undefined); },
+      );
+      setTimeout(function () { start(undefined); }, 2000);
+    } catch (e) {
+      start(undefined);
+    }
+  }
+
+  globalThis.ObsAutoWatcher = { classifyVideo: classifyVideo, init: init };
   if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.sendMessage) init();
 })();
