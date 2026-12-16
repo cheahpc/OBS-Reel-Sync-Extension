@@ -3,9 +3,40 @@
   <head>
     <meta charset="utf-8" />
     <title>OBS Auto Record</title>
+    <style>
+      body { font-family: sans-serif; width: 280px; padding: 0.6em 0.8em; }
+      .row { margin: 0.5em 0; }
+      #status { font-weight: bold; }
+      #dry { color: #a60; }
+      button, select { margin-right: 0.4em; margin-top: 0.3em; }
+      .note { font-size: 0.85em; color: #555; }
+    </style>
   </head>
   <body>
-    <!-- TODO(Task 7): status, master switch, site mute, test connection. -->
-    <script src="popup.js"></script>
+    <div class="row" id="status">Loading…</div>
+    <div class="row" id="dry" hidden>Dry-run: OBS untouched.</div>
+    <div class="row">
+      <label>Mode:
+        <select id="mode">
+          <option value="AUTO">Auto</option>
+          <option value="OFF">Off</option>
+          <option value="DRY_RUN">Dry-run</option>
+        </select>
+      </label>
+    </div>
+    <div class="row">
+      <button id="testBtn" type="button">Test connection</button>
+      <span id="testResult"></span>
+    </div>
+    <div class="row">
+      <button id="stopBtn" type="button">Stop recording</button>
+      <button id="muteBtn" type="button">Mute this site</button>
+    </div>
+    <div class="row">
+      <button id="settingsBtn" type="button">Settings</button>
+      <button id="testPageBtn" type="button">Test page</button>
+    </div>
+    <p class="note">No file limit: a forgotten live tab records until you stop it. This popup always shows recording state.</p>
+    <script src="popup.js" type="module"></script>
   </body>
 </html>
