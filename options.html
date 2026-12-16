@@ -3,9 +3,21 @@
   <head>
     <meta charset="utf-8" />
     <title>OBS Auto Record Settings</title>
+    <style>
+      body { font-family: sans-serif; max-width: 640px; margin: 1em auto; padding: 0 1em; }
+      fieldset { margin-bottom: 1em; }
+      label { display: block; margin: 0.4em 0; }
+      #status { color: green; min-height: 1.2em; }
+    </style>
   </head>
   <body>
-    <!-- TODO(Task 2): grouped controls per settings group. -->
+    <h1>OBS Auto Record — Settings</h1>
+    <div id="form"></div>
+    <p>
+      <button id="testBtn" type="button">Test connection</button>
+      <span id="testResult"></span>
+    </p>
+    <p id="status" role="status"></p>
     <script src="options.js" type="module"></script>
   </body>
 </html>
