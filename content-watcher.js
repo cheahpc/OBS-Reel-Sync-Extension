@@ -63,13 +63,38 @@
     });
   }
 
+  // "0:05" -> 5. Null when no countdown readable.
+  function parseAdRemaining(text) {
+    if (!text) return null;
+    var m = /(\d+):(\d\d?)/.exec(text);
+    if (!m) return null;
+    return Number(m[1]) * 60 + Number(m[2]);
+  }
+
+  function readAdRemaining() {
+    var el = document.querySelector('.ytp-ad-duration-remaining') || document.querySelector('.ytp-ad-text');
+    return parseAdRemaining(el ? el.textContent : null);
+  }
+
   function watchAds(reportAd) {
     var showing = document.querySelector('.ad-showing') !== null;
-    new MutationObserver(function () {
-      var now = document.querySelector('.ad-showing') !== null;
+    var tickTimer = 0;
+    function setShowing(now) {
       if (now === showing) return;
       showing = now;
-      reportAd(now ? 'AD_START' : 'AD_END');
+      if (now) {
+        reportAd('AD_START');
+        tickTimer = setInterval(function () {
+          send({ type: 'OBS-AUTO', event: 'AD_TICK', videoId: 'ad', remainingSec: readAdRemaining() });
+        }, 1000);
+      } else {
+        clearInterval(tickTimer);
+        tickTimer = 0;
+        reportAd('AD_END');
+      }
+    }
+    new MutationObserver(function () {
+      setShowing(document.querySelector('.ad-showing') !== null);
     }).observe(document.documentElement, { attributes: true, attributeFilter: ['class'], subtree: true });
   }
 
@@ -110,6 +135,6 @@
     }
   }
 
-  globalThis.ObsAutoWatcher = { classifyVideo: classifyVideo, init: init };
+  globalThis.ObsAutoWatcher = { classifyVideo: classifyVideo, parseAdRemaining: parseAdRemaining, init: init };
   if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.sendMessage) init();
 })();

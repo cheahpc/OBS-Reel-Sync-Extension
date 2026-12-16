@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 await import('../content-watcher.js');
-const { classifyVideo } = globalThis.ObsAutoWatcher;
+const { classifyVideo, parseAdRemaining } = globalThis.ObsAutoWatcher;
 
 const STRICT = { triggerStrictness: 'STRICT', minClipSec: 30 };
 
@@ -26,6 +26,13 @@ test('tiny players and short clips are ignored under STRICT', () => {
     classifyVideo({ muted: false, width: 640, duration: 12 }, STRICT),
     'ignored:short',
   );
+});
+
+test('ad countdown text parses to seconds left', () => {
+  assert.equal(parseAdRemaining('0:05'), 5);
+  assert.equal(parseAdRemaining('1:02'), 62);
+  assert.equal(parseAdRemaining(''), null);
+  assert.equal(parseAdRemaining(null), null);
 });
 
 test('real videos are recordable, loose mode records everything', () => {

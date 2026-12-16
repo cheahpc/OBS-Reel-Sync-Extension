@@ -1,1 +1,159 @@
-// TODO(Task 4): decide(state, event, settings, nowMs) + reduce(state, decision).
+// Pure rules engine. No Chrome APIs, no I/O.
+// decide(state, event, settings, nowMs) -> {action, timer?, delayMs?}
+// reduce(state, decision, event, nowMs, settings?) -> next state (serializable).
+
+export function initialState() {
+  return {
+    phase: 'IDLE', // IDLE | RECORDING | RECORD_PAUSED
+    owned: false, // recording was started by us (set by background after START)
+    foreign: false, // a recording already ran when we wanted to start
+    playingTabs: {}, // tabId -> 1 while a recordable video plays there
+    oneOnlyFired: false,
+    lastEndMs: 0,
+    adActive: false,
+    promptOpen: false,
+    recordStartMs: 0,
+  };
+}
+
+function withoutTab(tabs, tabId) {
+  const next = { ...tabs };
+  delete next[tabId];
+  return next;
+}
+
+const nonePlaying = (tabs) => Object.keys(tabs).length === 0;
+
+export function decide(state, event, s, nowMs) {
+  switch (event.kind) {
+    case 'REARM':
+      return { action: 'NONE' };
+
+    case 'PLAY': {
+      if (s.masterMode === 'OFF') return { action: 'NONE' };
+      if (s.endScope === 'ONE_ONLY' && state.oneOnlyFired) {
+        if (nowMs - state.lastEndMs <= s.oneOnlyRearmMin * 60_000) return { action: 'NONE' };
+        // else: rearmed by time, fall through to START
+      }
+      if (event.recordingNow && !state.owned && state.phase !== 'RECORDING') {
+        return { action: 'NONE' }; // reduce() marks foreign
+      }
+      if (state.phase === 'RECORDING' || state.phase === 'RECORD_PAUSED') return { action: 'NONE' };
+      return { action: 'START' };
+    }
+
+    case 'PAUSE': {
+      if (!nonePlaying(withoutTab(state.playingTabs, event.tabId))) return { action: 'NONE' };
+      if (state.phase !== 'RECORDING' || !state.owned) return { action: 'NONE' };
+      const mode = event.abandoned && s.pauseMode === 'PROMPT' ? 'WAIT_X' : s.pauseMode;
+      switch (mode) {
+        case 'STOP_NOW': return { action: 'STOP' };
+        case 'WAIT_X': return { action: 'SCHEDULE', timer: 'PAUSE', delayMs: s.pauseGraceSec * 1000 };
+        case 'PROMPT': return { action: 'PROMPT' };
+        default: return { action: 'NONE' }; // KEEP
+      }
+    }
+
+    case 'ENDED': {
+      if (!nonePlaying(withoutTab(state.playingTabs, event.tabId))) return { action: 'NONE' };
+      if (state.phase !== 'RECORDING' || !state.owned) return { action: 'NONE' };
+      if (s.endScope === 'ONE_ONLY') return { action: 'STOP' };
+      return { action: 'SCHEDULE', timer: 'GAP', delayMs: s.gapWindowSec * 1000 };
+    }
+
+    case 'AD_START': {
+      if (s.adsMode !== 'PAUSE_WITH_BUFFER') return { action: 'NONE' };
+      if (state.phase !== 'RECORDING' || !state.owned) return { action: 'NONE' };
+      return { action: 'SCHEDULE', timer: 'AD_PAUSE', delayMs: s.adPauseDelaySec * 1000 };
+    }
+
+    case 'AD_PAUSE_DUE': {
+      if (state.phase === 'RECORDING' && state.owned) return { action: 'PAUSE' };
+      return { action: 'NONE' };
+    }
+
+    case 'AD_TICK': {
+      if (state.phase === 'RECORD_PAUSED' && event.remainingSec != null
+        && event.remainingSec <= s.resumeEarlySec) return { action: 'RESUME' };
+      return { action: 'NONE' };
+    }
+
+    case 'AD_END': {
+      if (state.phase === 'RECORD_PAUSED') return { action: 'RESUME' };
+      return { action: 'NONE' };
+    }
+
+    case 'PAUSE_TIMEOUT': {
+      if (state.phase === 'RECORDING' && state.owned && nonePlaying(state.playingTabs)) {
+        return { action: 'STOP' };
+      }
+      return { action: 'NONE' };
+    }
+
+    case 'GAP_TIMEOUT': {
+      if (state.phase === 'RECORDING' && state.owned && nonePlaying(state.playingTabs)) {
+        return { action: 'STOP' };
+      }
+      return { action: 'NONE' };
+    }
+
+    case 'PROMPT_TIMEOUT':
+      return { action: 'NONE' }; // auto-Keep; background closes the notification
+
+    case 'MAXFILE_DUE': {
+      if (state.phase === 'RECORDING' && state.owned) return { action: 'RESTART' };
+      return { action: 'NONE' };
+    }
+
+    default:
+      return { action: 'NONE' };
+  }
+}
+
+export function reduce(state, decision, event, nowMs, settings) {
+  const next = { ...state, playingTabs: { ...state.playingTabs } };
+  if (event) {
+    if (event.kind === 'PLAY' && event.tabId) {
+      next.playingTabs[event.tabId] = 1;
+      if (event.recordingNow && !next.owned && next.phase !== 'RECORDING') next.foreign = true;
+    }
+    if ((event.kind === 'PAUSE' || event.kind === 'ENDED') && event.tabId) {
+      delete next.playingTabs[event.tabId];
+    }
+    if (event.kind === 'ENDED') next.lastEndMs = nowMs;
+    if (event.kind === 'AD_START') next.adActive = true;
+    if (event.kind === 'AD_END') next.adActive = false;
+    if (event.kind === 'REARM') next.oneOnlyFired = false;
+  }
+  switch (decision.action) {
+    case 'START':
+      next.phase = 'RECORDING';
+      next.recordStartMs = nowMs;
+      next.owned = false; // background sets true after StartRecord succeeds
+      next.oneOnlyFired = false;
+      break;
+    case 'STOP':
+      next.phase = 'IDLE';
+      next.owned = false;
+      next.foreign = false;
+      next.promptOpen = false;
+      next.adActive = false;
+      if (event && event.kind === 'ENDED' && settings && settings.endScope === 'ONE_ONLY') {
+        next.oneOnlyFired = true;
+      }
+      break;
+    case 'PAUSE':
+      next.phase = 'RECORD_PAUSED';
+      break;
+    case 'RESUME':
+      next.phase = 'RECORDING';
+      next.adActive = false;
+      break;
+    case 'PROMPT':
+      next.promptOpen = true;
+      break;
+    default:
+      break;
+  }
+  return next;
+}
