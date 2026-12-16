@@ -17,7 +17,7 @@ const SCHEMA = [
     ['oneOnlyRearmMin', 'ONE_ONLY re-arm minutes', ['number']],
   ]],
   ['Ads', [
-    ['adsMode', 'Behavior', ['select', ['INCLUDE', 'PAUSE_WITH_BUFFER']]],
+    ['adsMode', 'Behavior (pause falls back to stop/start split if this OBS lacks pause support)', ['select', ['INCLUDE', 'PAUSE_WITH_BUFFER']]],
     ['adPauseDelaySec', 'Pause delay seconds', ['number']],
     ['resumeEarlySec', 'Resume early seconds', ['number']],
   ]],
