@@ -12,18 +12,43 @@ function memStore(seed = {}) {
 
 test('defaults match spec', async () => {
   const s = await getSettings(memStore());
-  assert.equal(s.masterMode, 'AUTO');
+  assert.equal('masterMode' in s, false);
+  assert.equal('masterMode' in DEFAULTS, false);
   assert.equal(s.pauseMode, 'WAIT_X');
   assert.equal(s.pauseGraceSec, 30);
-  assert.equal(s.endScope, 'CONTINUOUS');
+  assert.equal(s.endScope, 'TIMER');
   assert.equal(s.gapWindowSec, 60);
   assert.equal(s.maxFileMinutes, 0);
+  assert.equal(s.oneOnlyLoops, 0);
+  assert.equal(s.oneOnlyBufferSec, 0);
   assert.equal(s.adsMode, 'PAUSE_WITH_BUFFER');
   assert.equal(s.adPauseDelaySec, 2);
   assert.equal(s.resumeEarlySec, 2);
   assert.equal(s.promptTimeoutSec, 60);
   assert.equal(s.triggerStrictness, 'STRICT');
   assert.equal(s.obsUrl, 'ws://localhost:4455');
+});
+
+test('legacy DRY_RUN mode migrates to dryRun toggle; masterMode stripped', async () => {
+  const s = await getSettings(memStore({ masterMode: 'DRY_RUN' }));
+  assert.equal('masterMode' in s, false);
+  assert.equal(s.dryRun, true);
+});
+
+test('saved RECORD_FIRST/AUTO/OFF masterMode is stripped, dryRun untouched', async () => {
+  for (const mm of ['RECORD_FIRST', 'AUTO', 'OFF']) {
+    const s = await getSettings(memStore({ masterMode: mm }));
+    assert.equal('masterMode' in s, false, mm);
+    assert.equal(s.dryRun, false, mm);
+  }
+  const kept = await getSettings(memStore({ masterMode: 'DRY_RUN', dryRun: false }));
+  assert.equal(kept.dryRun, false); // explicit saved dryRun wins over migration
+});
+
+test('legacy CONTINUOUS scope migrates to TIMER; ONE_ONLY stays', async () => {
+  assert.equal((await getSettings(memStore({ endScope: 'CONTINUOUS' }))).endScope, 'TIMER');
+  assert.equal((await getSettings(memStore({ endScope: 'ONE_ONLY' }))).endScope, 'ONE_ONLY');
+  assert.equal((await getSettings(memStore({ endScope: 'SPLIT_EACH' }))).endScope, 'SPLIT_EACH');
 });
 
 test('round trip persists a change and keeps other defaults', async () => {

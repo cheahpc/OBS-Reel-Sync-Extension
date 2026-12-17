@@ -1,9 +1,12 @@
-// Dry-run test page driver (classic script; also importable in node for pure logic).
+// Mockup test page driver (classic script; also importable in node for pure logic).
 (function () {
   'use strict';
 
   var TEST_WINDOW_SEC = 240; // about 4 minutes
   var SAMPLES = [
+    // MDN first: reliably reachable; the Google bucket can be blocked by
+    // network filters / Brave Shields, which silently dead-ends playback.
+    'https://interactive-examples.mdn.mozilla.net/media/cc0-videos/flower.mp4',
     'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4',
     'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerBlazes.mp4',
     'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerEscapes.mp4',
@@ -38,6 +41,13 @@
     if (el) el.textContent = `${new Date().toLocaleTimeString()} ${msg}\n${el.textContent}`;
   }
 
+  // Extension page: chrome.runtime is available directly (no content watcher relay).
+  function sendBg(msg) {
+    if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.sendMessage) {
+      try { chrome.runtime.sendMessage(msg); } catch (e) { /* context gone; ignore */ }
+    }
+  }
+
   function bglogRender(payload) {
     var el = document.getElementById('bglog');
     if (!el) return;
@@ -48,13 +58,21 @@
     var lines = [
       `mode=${payload.mode} phase=${payload.phase} owned=${payload.owned} foreign=${payload.foreign}`,
       `obs=${JSON.stringify(payload.status)}`,
-      '--- dry-run decisions (newest last) ---',
+      '--- automation decisions (newest last) ---',
     ];
     (payload.dryLog || []).forEach((e) => lines.push(`${new Date(e.ts).toLocaleTimeString()} ${e.event} -> ${e.decision}`));
     el.textContent = lines.join('\n');
   }
 
   function requestStatus() {
+    // Extension pages can call the background directly; the postMessage
+    // relay needs the content watcher, which never runs on this page.
+    if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.sendMessage) {
+      try {
+        chrome.runtime.sendMessage({ type: 'OBS-AUTO-STATUS' }, (res) => bglogRender(res || null));
+        return;
+      } catch (e) { /* fall through to relay */ }
+    }
     window.postMessage({ type: 'OBS-AUTO-PAGE', action: 'STATUS' }, '*');
   }
 
@@ -67,13 +85,19 @@
 
     overlay.querySelector('button').addEventListener('click', () => {
       overlay.hidden = true;
-      video.play();
+      const p = video.play();
+      if (p && p.catch) p.catch((e) => evlog(`play failed: ${e && e.name} ${e && e.message} — try Next sample`));
       evlog('play pressed: arming test');
+    });
+    video.addEventListener('error', () => {
+      const err = video.error;
+      evlog(`video error (code ${err ? err.code : '?'}): ${err ? err.message : 'failed to load'} — try Next sample`);
     });
 
     ['play', 'pause', 'ended'].forEach((name) => {
       video.addEventListener(name, () => {
         evlog(`${name} t=${video.currentTime.toFixed(1)}s / ${Number(video.duration).toFixed(0)}s`);
+        sendBg({ type: 'OBS-AUTO', event: name.toUpperCase(), videoId: 'test-player' });
       });
     });
 
@@ -97,15 +121,18 @@
       box.appendChild(label);
       document.getElementById('adSlot').appendChild(box);
       evlog('simulate ad: .ad-showing inserted (5s)');
+      sendBg({ type: 'OBS-AUTO', event: 'AD_START', videoId: 'test-player' });
       var timer = setInterval(() => {
         remaining -= 1;
         if (remaining <= 0) {
           clearInterval(timer);
           box.remove();
           evlog('simulate ad: ended');
+          sendBg({ type: 'OBS-AUTO', event: 'AD_END', videoId: 'test-player' });
           return;
         }
         label.textContent = `0:0${remaining}`;
+        sendBg({ type: 'OBS-AUTO', event: 'AD_TICK', videoId: 'test-player', remainingSec: remaining });
       }, 1000);
       label.textContent = '0:05';
     });
@@ -114,13 +141,15 @@
       sampleIdx = (sampleIdx + 1) % SAMPLES.length;
       capFired = false;
       video.src = SAMPLES[sampleIdx];
-      video.play();
+      const p = video.play();
+      if (p && p.catch) p.catch((e) => evlog(`play failed: ${e && e.name} ${e && e.message} — try Next sample`));
       evlog(`next: ${SAMPLES[sampleIdx]}`);
     });
 
     document.getElementById('resetBtn').addEventListener('click', () => {
       capFired = false;
       window.postMessage({ type: 'OBS-AUTO-PAGE', action: 'REARM' }, '*');
+      sendBg({ type: 'OBS-AUTO-REARM' });
       evlog('reset: re-arm requested');
     });
 

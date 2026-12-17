@@ -10,9 +10,9 @@ const FILES = [
   'obs-client.js',
   'settings.js',
   'popup.html',
-  'popup.js',
+  'src-ui/popup.jsx',
   'options.html',
-  'options.js',
+  'src-ui/options.jsx',
   'test-page.html',
   'test-page.js',
 ];
@@ -21,4 +21,5 @@ test('scaffold exists and manifest is MV3', () => {
   for (const f of FILES) assert.ok(existsSync(new URL(`../${f}`, import.meta.url)), f);
   const manifest = JSON.parse(readFileSync(new URL('../manifest.json', import.meta.url)));
   assert.equal(manifest.manifest_version, 3);
+  assert.ok(manifest.permissions.includes('scripting')); // rescan re-injection after extension reload
 });

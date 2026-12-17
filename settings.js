@@ -3,12 +3,14 @@
 export const STORE_KEY = 'obs-auto-record:v1';
 
 export const DEFAULTS = {
-  masterMode: 'AUTO', // AUTO | OFF | DRY_RUN
+  dryRun: false, // rehearsal only, toggled in the settings page
   pauseMode: 'WAIT_X', // STOP_NOW | WAIT_X | KEEP | PROMPT
   pauseGraceSec: 30,
-  endScope: 'CONTINUOUS', // ONE_ONLY | CONTINUOUS
-  gapWindowSec: 60,
-  maxFileMinutes: 0, // 0 = no limit (owner-confirmed)
+  endScope: 'TIMER', // ONE_ONLY | SPLIT_EACH | TIMER
+  gapWindowSec: 60, // deprecated; kept for storage compat, unused by rules
+  maxFileMinutes: 0, // TIMER split interval; 0 = no split
+  oneOnlyLoops: 0, // ONE_ONLY: repeats allowed after first end before cutoff
+  oneOnlyBufferSec: 0, // ONE_ONLY: seconds between final end and cutoff
   adsMode: 'PAUSE_WITH_BUFFER', // INCLUDE | PAUSE_WITH_BUFFER
   adPauseDelaySec: 2,
   resumeEarlySec: 2,
@@ -39,7 +41,14 @@ function defaultStore() {
 
 export async function getSettings(store = defaultStore()) {
   const saved = await store.get();
-  return { ...DEFAULTS, ...saved };
+  const merged = { ...DEFAULTS, ...saved };
+  // Legacy migration: DRY_RUN used to be a master mode; it is now the
+  // settings-page-only dryRun toggle. Any other saved masterMode is gone.
+  if (merged.masterMode === 'DRY_RUN' && saved.dryRun == null) merged.dryRun = true;
+  delete merged.masterMode;
+  // Legacy migration: CONTINUOUS (gap-window scope) is now TIMER.
+  if (merged.endScope === 'CONTINUOUS') merged.endScope = 'TIMER';
+  return merged;
 }
 
 export async function setSettings(patch, store = defaultStore()) {

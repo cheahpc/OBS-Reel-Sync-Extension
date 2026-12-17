@@ -28,7 +28,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 export class ObsClient {
   constructor({
     url, password, createSocket, openTimeoutMs = 10000, requestTimeoutMs = 10000,
-    backoffMs = [1000, 2000, 5000, 10000, 30000], onEvent,
+    backoffMs = [1000, 2000, 5000, 10000, 30000], onEvent, intentMaxAgeMs = 30000,
   } = {}) {
     this._url = url;
     this._password = password;
@@ -42,7 +42,8 @@ export class ObsClient {
     this._manualClose = false;
     this._reqSeq = 0;
     this._awaiting = new Map(); // requestId -> {resolve, reject, timer}
-    this._intent = null; // at most one queued {method}
+    this._intentMaxAgeMs = intentMaxAgeMs;
+    this._intent = null; // at most one queued {method, ts}
     this._reconnecting = false;
     this.supportsPause = true;
   }
@@ -57,8 +58,10 @@ export class ObsClient {
 
   async connect() {
     if (this.connected) return;
+    if (this._connectPromise) return this._connectPromise; // share in-flight handshake
     this._manualClose = false;
-    await this._openOnce();
+    this._connectPromise = this._openOnce().finally(() => { this._connectPromise = null; });
+    return this._connectPromise;
   }
 
   disconnect() {
@@ -104,7 +107,7 @@ export class ObsClient {
 
   async _act(method, requestType, data) {
     if (!this.connected) {
-      this._intent = { method }; // single slot: latest intent wins
+      this._intent = { method, ts: Date.now() }; // single slot: latest intent wins
       return { ok: true, queued: true };
     }
     await this._request(requestType, data);
@@ -240,6 +243,10 @@ export class ObsClient {
     const intent = this._intent;
     this._intent = null;
     if (!intent) return;
+    // Stale intent (OBS was down a while): replaying e.g. an old stopRecord
+    // would kill whatever recording happens to be running now. Drop it.
+    const ts = intent.ts ?? intent.queuedAt;
+    if (typeof ts === 'number' && Date.now() - ts > this._intentMaxAgeMs) return;
     try {
       await this[intent.method]();
     } catch (e) {

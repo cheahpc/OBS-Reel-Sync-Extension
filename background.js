@@ -5,13 +5,14 @@ import { getSettings } from './settings.js';
 import { decide, reduce, initialState, keysForTab } from './rules.js';
 import { ObsClient } from './obs-client.js';
 
-const ALARM_NAMES = ['PAUSE', 'GAP', 'PROMPT_TIMEOUT', 'AD_PAUSE', 'MAXFILE', 'POLL'];
+const ALARM_NAMES = ['PAUSE', 'GAP', 'PROMPT_TIMEOUT', 'AD_PAUSE', 'MAXFILE', 'POLL', 'END_CUTOFF'];
 const SYNTHETIC = {
   PAUSE: { kind: 'PAUSE_TIMEOUT' },
   GAP: { kind: 'GAP_TIMEOUT' },
   PROMPT_TIMEOUT: { kind: 'PROMPT_TIMEOUT' },
   AD_PAUSE: { kind: 'AD_PAUSE_DUE' },
   MAXFILE: { kind: 'MAXFILE_DUE' },
+  END_CUTOFF: { kind: 'END_CUTOFF_DUE' },
 };
 
 function toRuleEvent(msg, tabId) {
@@ -35,8 +36,11 @@ export function createController(deps) {
     lastStatus: { connected: false, recording: false, paused: false },
     dryLog: [],
     _client: null,
+    _clientCreds: null,
+    _overlayTimer: null,
     _notifiedDown: false,
     _promptId: null,
+    _promptTarget: null, // {tabId, frameId, videoId} of the in-page prompt, for hide/answer routing
     _splitAd: false, // true when OBS lacks pause and ads fall back to stop/start
 
     _settings() {
@@ -44,7 +48,7 @@ export function createController(deps) {
     },
 
     _dry(s) {
-      return s.masterMode === 'DRY_RUN';
+      return s.dryRun === true;
     },
 
     _log(entry) {
@@ -61,14 +65,62 @@ export function createController(deps) {
 
     _clientFor(s) {
       if (this._dry(s)) return null;
+      const creds = { url: s.obsUrl, password: s.obsPassword };
+      const stale = this._client
+        && (this._clientCreds?.url !== creds.url || this._clientCreds?.password !== creds.password);
+      if (stale) {
+        // URL/password changed since this client was built; it is bound
+        // to the old credentials. Retire it (disconnect also stops its
+        // reconnect loop) and build a fresh one below.
+        try { this._client.disconnect(); } catch { /* already gone */ }
+        this._client = null;
+      }
       if (!this._client) {
-        this._client = deps.createClient({ url: s.obsUrl, password: s.obsPassword });
+        this._clientCreds = creds;
+        this._client = deps.createClient(creds);
         this._client.connect().then(
           () => { this._notifiedDown = false; },
           () => this._notifyDown(s),
         );
       }
       return this._client;
+    },
+
+    _tabNum(event) {
+      const n = Number(event?.tabId);
+      return Number.isFinite(n) ? n : null;
+    },
+
+    _showOverlay(event, kind, totalSec, timerName) {
+      this._overlayTimer = timerName ?? null;
+      const tabId = this._tabNum(event);
+      if (!deps.sendTab || tabId == null) return;
+      deps.sendTab(tabId, event.frameId, {
+        type: 'OBS-AUTO-OVERLAY', action: 'show', kind, totalSec,
+        text: kind === 'pause' ? 'Pausing recording' : 'Stopping recording',
+      });
+    },
+
+    _hideOverlay(event, force = false) {
+      // END_CUTOFF is imminent by design: a new play/loop during the
+      // buffer must not dismiss its countdown (the alarm still fires).
+      if (!force && this._overlayTimer === 'END_CUTOFF') return;
+      this._overlayTimer = null;
+      const tabId = this._tabNum(event);
+      if (!deps.sendTab || tabId == null) return;
+      deps.sendTab(tabId, event.frameId, { type: 'OBS-AUTO-OVERLAY', action: 'hide' });
+    },
+
+    // Primary prompt surface: in-page dialog with Keep/Stop + auto-keep
+    // countdown. OS notification is only secondary (Brave/OS may suppress
+    // chrome.notifications, and buttons there are easy to miss).
+    _showPromptOverlay(event, totalSec) {
+      const tabId = this._tabNum(event);
+      if (!deps.sendTab || tabId == null) return;
+      deps.sendTab(tabId, event.frameId, {
+        type: 'OBS-AUTO-OVERLAY', action: 'show', kind: 'prompt', totalSec,
+        text: 'Video paused — keep recording?',
+      });
     },
 
     _notifyDown(s) {
@@ -86,6 +138,10 @@ export function createController(deps) {
       const client = this._clientFor(s);
       if (!client) return this.lastStatus.recording;
       try {
+        // Wait for the handshake: on a cold client getStatus would race
+        // the floating connect() and report a stale false, missing the
+        // adoption of an already-running OBS recording.
+        await client.connect();
         const st = await client.getStatus();
         this.lastStatus = st;
         return st.recording;
@@ -103,12 +159,12 @@ export function createController(deps) {
         deps.notify.close(this._promptId);
         this._promptId = null;
       }
+      this._promptTarget = null;
       this.state = { ...this.state, promptOpen: false };
     },
 
     async handleTabRemoved(tabId) {
       const s = await this._settings();
-      if (s.masterMode === 'OFF') return;
       const id = String(tabId);
       if (keysForTab(this.state.playingTabs, id).length === 0) return;
       const event = { kind: 'PAUSE', tabId: id, abandoned: true };
@@ -117,7 +173,8 @@ export function createController(deps) {
     },
 
     _scheduleMaxFile(s) {
-      if ((s.maxFileMinutes ?? 0) > 0) {
+      // File splitting is TIMER-scope only; other scopes stop at ends.
+      if (s.endScope === 'TIMER' && (s.maxFileMinutes ?? 0) > 0) {
         deps.alarms.set('MAXFILE', s.maxFileMinutes * 60_000);
       }
     },
@@ -126,9 +183,15 @@ export function createController(deps) {
       if (!msg || typeof msg.type !== 'string') return undefined;
       if (msg.type === 'OBS-AUTO-STATUS') {
         const s = await this._settings();
+        // Kick client creation so a popup open after SW restart starts
+        // connecting now (snapshot below still returns current lastStatus;
+        // the next 5s POLL refreshes it).
+        if (!this._dry(s) && !this._client) this._clientFor(s);
         return {
-          mode: s.masterMode, phase: this.state.phase, owned: this.state.owned,
-          foreign: this.state.foreign, status: this.lastStatus, dryLog: this.dryLog.slice(-20),
+          phase: this.state.phase, owned: this.state.owned,
+          adopted: this.state.adopted === true, sessionArmed: this.state.sessionArmed === true,
+          foreign: this.state.foreign, oneOnlyFired: this.state.oneOnlyFired === true,
+          status: this.lastStatus, dryLog: this.dryLog.slice(-20),
         };
       }
       if (msg.type === 'OBS-AUTO-GET-SETTINGS') return this._settings();
@@ -138,15 +201,28 @@ export function createController(deps) {
         return { ok: true };
       }
       if (msg.type === 'OBS-AUTO-TEST') return this.testConnection();
+      if (msg.type === 'OBS-AUTO-RESCAN') {
+        const s = await this._settings();
+        if (this._dry(s)) return { ok: true };
+        this._clientFor(s); // recreate if SW restarted; connect runs async
+        try { await deps.broadcastRescan?.(); } catch { /* tabs may close mid-broadcast */ }
+        return { ok: true };
+      }
       if (msg.type === 'OBS-AUTO-STOP') return this._manualStop();
+      if (msg.type === 'OBS-AUTO-PROMPT-ANSWER') return this._resolvePrompt(msg.answer, sender);
       if (msg.type !== 'OBS-AUTO' || !msg.event) return undefined;
 
       const s = await this._settings();
-      if (s.masterMode === 'OFF') return undefined;
       const tabId = String(sender.tabId ?? msg.tabId ?? 'page');
       const event = toRuleEvent(msg, tabId);
       if (!event) return undefined;
+      event.frameId = sender.frameId;
       if (event.kind === 'PLAY') event.recordingNow = await this._currentRecording(s);
+      // Hook onto a manually-started OBS recording before deciding: pause/
+      // end rules then apply exactly as if we had started it.
+      if (event.kind === 'PLAY' && event.recordingNow && !this.state.owned && !this.state.adopted) {
+        this.state = { ...this.state, adopted: true, sessionArmed: true, phase: 'RECORDING', foreign: false };
+      }
 
       const decision = decide(this.state, event, s, now());
       await this._execute(decision, event, s);
@@ -160,26 +236,53 @@ export function createController(deps) {
         return;
       }
       const s = await this._settings();
-      if (s.masterMode === 'OFF') return;
+      if (name === 'MAXFILE') {
+        // Duplicate delivery guard: timers now fire via both setTimeout and
+        // the chrome.alarms backstop. A consumed MAXFILE's backstop can land
+        // after RESTART rescheduled a fresh MAXFILE for the new recording,
+        // and decide() (RECORDING && owned) would RESTART again. Only honour
+        // MAXFILE when the current recording is actually due its split.
+        const dueMs = (s.maxFileMinutes ?? 0) * 60_000;
+        if (dueMs > 0 && now() - (this.state.recordStartMs || 0) < dueMs - 1000) return;
+      }
       const decision = decide(this.state, SYNTHETIC[name], s, now());
       await this._execute(decision, SYNTHETIC[name], s);
     },
 
     async handleNotificationButton(notificationId, buttonIndex) {
-      if (notificationId !== this._promptId) return;
+      // Stateless-safe: after an MV3 restart _promptId is null, but the
+      // prompt notification (the only one with buttons) may still be
+      // clicked. Accept it then; a mismatched id while a prompt is known
+      // open is stale and ignored.
+      if (this._promptId && notificationId !== this._promptId) return;
+      await this._resolvePrompt(buttonIndex === 1 ? 'stop' : 'keep', {}, notificationId);
+    },
+
+    // Shared Keep/Stop resolution for in-page dialog and OS notification.
+    // Works even if the service worker restarted mid-prompt (fresh state,
+    // no _promptId/_promptTarget): 'stop' still stops + cleans timers,
+    // 'keep' just dismisses. Dismisses the other surface either way.
+    async _resolvePrompt(answer, sender = {}, notificationId = null) {
+      if (answer !== 'keep' && answer !== 'stop') return undefined;
       const s = await this._settings();
-      deps.notify.close(notificationId);
-      this._promptId = null;
-      if (buttonIndex === 1) {
-        // Stop
-        const decision = { action: 'STOP' };
-        this.state = reduce(this.state, decision, { kind: 'PAUSE_TIMEOUT' }, now());
-        await this._doStop(s, decision);
-      } else {
-        // Keep (or dismiss): auto-keep, recording continues
-        this.state = { ...this.state, promptOpen: false };
+      const target = this._promptTarget
+        || (sender.tabId != null ? { tabId: sender.tabId, frameId: sender.frameId } : null);
+      const storedId = this._promptId;
+      this._clearTimers(['PROMPT_TIMEOUT']);
+      this._closePrompt();
+      if (notificationId && notificationId !== storedId) deps.notify.close(notificationId);
+      if (target) this._hideOverlay(target);
+      if (answer === 'stop') {
+        this.state = reduce(this.state, { action: 'STOP' }, { kind: 'PAUSE_TIMEOUT' }, now(), s);
+        if (this._dry(s)) {
+          this._log({ event: 'PROMPT_ANSWER', decision: 'WOULD-STOP recording' });
+        } else {
+          this._clientFor(s); // create client if SW restarted; stop queues until connected
+          await this._doStop(s, { action: 'STOP' });
+        }
       }
       this._badge();
+      return { ok: true };
     },
 
     async _execute(decision, event, s) {
@@ -190,6 +293,14 @@ export function createController(deps) {
       if (event.kind === 'PLAY') {
         this._clearTimers(['PAUSE', 'GAP', 'PROMPT_TIMEOUT']);
         this._closePrompt();
+        this._hideOverlay(event);
+      } else if (event.kind === 'PROMPT_TIMEOUT') {
+        // Auto-keep: close notification + hide in-page dialog. Previously
+        // decide() returned NONE here and _execute did neither, leaving
+        // the prompt surfaces hanging.
+        const target = this._promptTarget;
+        this._closePrompt();
+        if (target) this._hideOverlay(target);
       } else if (event.kind === 'ENDED') {
         this._clearTimers(['PAUSE']);
       } else if (event.kind === 'AD_END') {
@@ -212,14 +323,24 @@ export function createController(deps) {
                 this.state = { ...this.state, startExpect: true };
               }
             } catch (e) {
-              this.state = freshState();
-              deps.notify.show({ title: 'OBS Auto Record: start failed', message: String(e?.message ?? e), buttons: [] });
+              // StartRecord can fail because OBS is already recording
+              // (started manually between our status check and the
+              // request): adopt that recording instead of wiping state.
+              let alreadyRecording = false;
+              try { alreadyRecording = (await client.getStatus()).recording; } catch { /* still failing */ }
+              if (alreadyRecording) {
+                this.state = { ...this.state, adopted: true, sessionArmed: true, phase: 'RECORDING', foreign: false, startExpect: false };
+              } else {
+                this.state = freshState();
+                deps.notify.show({ title: 'OBS Auto Record: start failed', message: String(e?.message ?? e), buttons: [] });
+              }
             }
           }
           break;
         }
         case 'STOP': {
           this.state = reduce(this.state, decision, event, now(), s);
+          this._hideOverlay(event, true);
           if (dry) {
             this._log({ event: event.kind, decision: 'WOULD-STOP recording' });
           } else {
@@ -282,6 +403,8 @@ export function createController(deps) {
               message: 'Keep recording or stop it?',
               buttons: [{ title: 'Keep' }, { title: 'Stop' }],
             });
+            this._promptTarget = { tabId: event.tabId, frameId: event.frameId, videoId: event.videoId };
+            this._showPromptOverlay(event, s.promptTimeoutSec ?? 60);
             deps.alarms.set('PROMPT_TIMEOUT', (s.promptTimeoutSec ?? 60) * 1000);
           }
           break;
@@ -289,6 +412,9 @@ export function createController(deps) {
         case 'SCHEDULE': {
           this.state = reduce(this.state, decision, event, now(), s);
           deps.alarms.set(decision.timer, decision.delayMs);
+          if (!dry) {
+            this._showOverlay(event, decision.timer === 'AD_PAUSE' ? 'pause' : 'stop', decision.delayMs / 1000, decision.timer);
+          }
           if (dry) this._log({ event: event.kind, decision: `WOULD-WAIT ${decision.timer} ${decision.delayMs}ms` });
           break;
         }
@@ -313,6 +439,9 @@ export function createController(deps) {
         }
         default: {
           this.state = reduce(this.state, decision, event, now(), s);
+          if (dry && event.kind === 'PLAY') {
+            this._log({ event: event.kind, decision: 'WOULD-WAIT (start OBS recording to arm)' });
+          }
           break;
         }
       }
@@ -320,11 +449,8 @@ export function createController(deps) {
     },
 
     async _doStop(s, decision) {
-      this._clearTimers(['PAUSE', 'GAP', 'PROMPT_TIMEOUT', 'AD_PAUSE', 'MAXFILE']);
-      if (this._promptId) {
-        deps.notify.close(this._promptId);
-        this._promptId = null;
-      }
+      this._clearTimers(['PAUSE', 'GAP', 'PROMPT_TIMEOUT', 'AD_PAUSE', 'MAXFILE', 'END_CUTOFF']);
+      this._closePrompt();
       this.state = { ...this.state, startExpect: false, pausedByUs: false };
       const client = this._client;
       if (!client) return;
@@ -337,7 +463,7 @@ export function createController(deps) {
 
     async _manualStop() {
       const s = await this._settings();
-      this.state = reduce(this.state, { action: 'STOP' }, { kind: 'PAUSE_TIMEOUT' }, now(), s);
+      this.state = { ...reduce(this.state, { action: 'STOP' }, { kind: 'PAUSE_TIMEOUT' }, now(), s), sessionArmed: false };
       if (!this._dry(s)) await this._doStop(s, { action: 'STOP' });
       else this._log({ event: 'MANUAL', decision: 'WOULD-STOP recording' });
       this._badge();
@@ -346,8 +472,10 @@ export function createController(deps) {
 
     async _poll() {
       const s = await this._settings();
-      if (this._dry(s) || s.masterMode === 'OFF') return;
-      const client = this._client;
+      if (this._dry(s)) return;
+      // Lazily (re)create after SW restart: bailing on null _client left
+      // lastStatus stale forever (POLL woke the SW but poll exited).
+      const client = this._clientFor(s);
       if (!client) return;
       let st;
       try {
@@ -362,10 +490,17 @@ export function createController(deps) {
         // Our queued start landed while offline.
         this.state = { ...this.state, owned: true, startExpect: false };
         this._scheduleMaxFile(s);
-      } else if (st.recording && !this.state.owned && !this.state.foreign
-        && this.state.phase !== 'RECORDING') {
-        this.state = { ...this.state, foreign: true };
-      } else if (!st.recording && this.state.owned) {
+      } else if (st.recording && !this.state.owned && !this.state.adopted) {
+        // Manually started in OBS: adopt it (pause/end rules now apply).
+        this.state = { ...this.state, adopted: true, sessionArmed: true, phase: 'RECORDING', foreign: false };
+      } else if (!st.recording && this.state.startExpect && !this.state.owned
+        && now() - (this.state.recordStartMs || 0) > 30000) {
+        // Queued start expired in ObsClient (intentMaxAgeMs) or never landed;
+        // authoritative status says not recording. Step back so the next PLAY
+        // can START again instead of wedging in RECORDING/startExpect. Age
+        // guard avoids racing a replay still in flight right after reconnect.
+        this.state = freshState();
+      } else if (!st.recording && (this.state.owned || this.state.adopted)) {
         // Stopped in OBS by hand: human wins, step back.
         this.state = freshState();
         deps.notify.show({
@@ -373,7 +508,7 @@ export function createController(deps) {
           message: 'Recording was stopped in OBS. Automation stepped back.',
           buttons: [],
         });
-      } else if (st.paused && this.state.owned && !this.state.pausedByUs) {
+      } else if (st.paused && (this.state.owned || this.state.adopted) && !this.state.pausedByUs) {
         // Paused in OBS by hand: human wins, step back.
         this.state = freshState();
         deps.notify.show({
@@ -404,6 +539,8 @@ export function createController(deps) {
 
 // ---- Real Chrome wiring (no-op in node --test) ----
 if (typeof chrome !== 'undefined' && chrome.runtime?.id) {
+  const pendingTimeouts = new Map(); // name -> setTimeout handle (see alarms dep below)
+  let rescanInFlight = null;
   const controller = createController({
     loadSettings: getSettings,
     createClient: ({ url, password }) =>
@@ -424,8 +561,29 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.id) {
         },
       }),
     alarms: {
-      set: (name, delayMs) => chrome.alarms.create(name, { when: Date.now() + delayMs }),
-      clear: (name) => chrome.alarms.clear(name),
+      // Dual-schedule: chrome.alarms fires with ~30s minimum granularity, far
+      // too coarse for short timers (END_CUTOFF buffer, AD_PAUSE delay, PAUSE
+      // grace all fire up to ~30s late, letting looping videos play on). The
+      // setTimeout fires on time while the SW lives; the chrome alarm stays
+      // as the restart-surviving backstop if the SW is killed before the
+      // timeout fires. Whichever path fires first consumes the other, and a
+      // duplicate delivery is a no-op via decide() guards (MAXFILE is
+      // additionally age-guarded in handleAlarm).
+      set: (name, delayMs) => {
+        chrome.alarms.create(name, { when: Date.now() + delayMs });
+        const prev = pendingTimeouts.get(name);
+        if (prev != null) clearTimeout(prev);
+        pendingTimeouts.set(name, setTimeout(() => {
+          pendingTimeouts.delete(name);
+          chrome.alarms.clear(name); // timeout won the race; cancel backstop
+          void controller.handleAlarm(name);
+        }, delayMs));
+      },
+      clear: (name) => {
+        const t = pendingTimeouts.get(name);
+        if (t != null) { clearTimeout(t); pendingTimeouts.delete(name); }
+        chrome.alarms.clear(name);
+      },
     },
     notify: {
       show: (opts) => {
@@ -443,10 +601,44 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.id) {
     },
     log: () => {},
     badge: (text) => chrome.action.setBadgeText({ text }),
+    sendTab: (tabId, frameId, msg) => {
+      try {
+        const p = frameId != null
+          ? chrome.tabs.sendMessage(tabId, msg, { frameId })
+          : chrome.tabs.sendMessage(tabId, msg);
+        p?.catch?.(() => {});
+      } catch { /* tab/frame gone */ }
+    },
+    broadcastRescan: () => {
+      if (rescanInFlight) return rescanInFlight;
+      rescanInFlight = (async () => {
+        const msg = { type: 'OBS-AUTO-RESCAN' };
+        let tabs = [];
+        try { tabs = await chrome.tabs.query({}); } catch { return; }
+        for (const tab of tabs) {
+          if (tab?.id == null) continue;
+          let delivered = false;
+          try {
+            const res = await chrome.tabs.sendMessage(tab.id, msg);
+            delivered = !!(res && res.ok); // watcher responds only when alive
+          } catch { delivered = false; }
+          if (delivered) continue;
+          // No live watcher answered (extension-reload orphan, or never
+          // injected): inject a fresh watcher, then rescan again. The
+          // injected watcher's boot poll catches playing videos even if
+          // the second message races its listener registration.
+          try {
+            await chrome.scripting.executeScript({ target: { tabId: tab.id, allFrames: true }, files: ['content-watcher.js'] });
+            try { await chrome.tabs.sendMessage(tab.id, msg); } catch { /* boot poll is the safety net */ }
+          } catch { /* restricted page (chrome://, extension pages, web store) */ }
+        }
+      })().finally(() => { rescanInFlight = null; });
+      return rescanInFlight;
+    },
   });
 
   chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-    controller.handleMessage(msg, { tabId: sender.tab?.id }).then(sendResponse);
+    controller.handleMessage(msg, { tabId: sender.tab?.id, frameId: sender.frameId }).then(sendResponse);
     return true;
   });
   chrome.alarms.onAlarm.addListener((alarm) => {

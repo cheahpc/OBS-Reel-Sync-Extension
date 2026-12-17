@@ -2,7 +2,7 @@
 <html>
   <head>
     <meta charset="utf-8" />
-    <title>OBS Auto Record — Dry-run Test Page</title>
+    <title>OBS Auto Record — Mockup Test Player</title>
     <style>
       body { font-family: sans-serif; max-width: 760px; margin: 1em auto; padding: 0 1em; }
       #stage { position: relative; background: #000; }
@@ -19,8 +19,8 @@
     </style>
   </head>
   <body>
-    <h1>Dry-run test page</h1>
-    <p>Press play to arm the test. Nothing here touches OBS unless master mode is AUTO.</p>
+    <h1>Mockup test player</h1>
+    <p>Press play to arm the test. This page ACTUALLY triggers OBS recording start/stop when Mode is Auto Start/Stop or Record first and OBS is running — keep OBS open, recording will really happen (use a throwaway scene/profile if unsure). If Dry-run was left on from before, decisions are log-only (the automation log below shows the mode).</p>
     <div id="stage">
       <video id="v" controls preload="auto"></video>
       <div id="playOverlay"><button type="button">▶ Press play to arm test</button></div>

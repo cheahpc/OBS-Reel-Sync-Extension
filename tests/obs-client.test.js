@@ -92,6 +92,18 @@ test('handshake identifies with auth, then GetRecordStatus reports idle', async 
   client.disconnect();
 });
 
+test('concurrent connect() calls share one socket', async () => {
+  const fx = makeFactory();
+  const client = newClient(fx);
+  const p1 = client.connect();
+  const p2 = client.connect();
+  assert.equal(fx.server.count(), 1);
+  await doHandshake(fx, p1);
+  await p2;
+  assert.equal(client.connected, true);
+  client.disconnect();
+});
+
 test('action while offline queues exactly one intent', async () => {
   const fx = makeFactory(); // never opened
   const client = newClient(fx, { openTimeoutMs: 20 });
@@ -99,6 +111,44 @@ test('action while offline queues exactly one intent', async () => {
   await client.startRecord();
   await client.stopRecord();
   assert.equal(client.pendingIntent(), 'stopRecord');
+  client.disconnect();
+});
+
+test('stale queued stop is NOT replayed on reconnect (intent expiry)', async () => {
+  const fx = makeFactory();
+  const client = newClient(fx, { backoffMs: [5] }); // default intentMaxAgeMs 30000
+  await doHandshake(fx, client.connect());
+
+  fx.server.drop();
+  await client.stopRecord(); // offline -> queued
+  assert.equal(client.pendingIntent(), 'stopRecord');
+  client._intent.ts = Date.now() - 60000; // queued a minute ago, OBS was down
+
+  await waitFor(() => (fx.server.count() === 2 ? true : null));
+  fx.server.open();
+  fx.server.deliver(HELLO);
+  await waitFor(() => fx.pairs[1].inbox.find((m) => m.op === 1));
+  fx.server.deliver(IDENTIFIED);
+  await waitFor(() => (client.pendingIntent() === null ? true : null));
+  assert.ok(!fx.pairs[1].inbox.some((m) => m.op === 6 && m.d?.requestType === 'StopRecord'));
+  client.disconnect();
+});
+
+test('intentMaxAgeMs param widens the replay window', async () => {
+  const fx = makeFactory();
+  const client = newClient(fx, { backoffMs: [5], intentMaxAgeMs: 120000 });
+  await doHandshake(fx, client.connect());
+
+  fx.server.drop();
+  await client.stopRecord();
+  client._intent.ts = Date.now() - 60000; // older than default 30s, within 120s
+
+  await waitFor(() => (fx.server.count() === 2 ? true : null));
+  fx.server.open();
+  fx.server.deliver(HELLO);
+  await waitFor(() => fx.pairs[1].inbox.find((m) => m.op === 1));
+  fx.server.deliver(IDENTIFIED);
+  await answerOk(fx, 'StopRecord');
   client.disconnect();
 });
 

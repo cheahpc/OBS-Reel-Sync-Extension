@@ -27,16 +27,15 @@ Write-Host "   $PkgName v$Version"
 
 Step 'Validate package'
 $required = @('manifest.json', 'background.js', 'content-watcher.js', 'rules.js',
-  'obs-client.js', 'settings.js', 'popup.html', 'popup.js',
-  'options.html', 'options.js', 'test-page.html', 'test-page.js',
+  'obs-client.js', 'settings.js', 'test-page.html', 'test-page.js',
   'icons\icon16.png', 'icons\icon48.png', 'icons\icon128.png',
-  'README.md', 'CHANGELOG.md')
+  'README.md', 'CHANGELOG.md', 'install.cmd', 'diagnose.cmd')
 foreach ($rel in $required) {
   if (-not (Test-Path (Join-Path $Root $rel))) { Fail "missing: $rel" }
 }
 Write-Host '   all required files present'
 foreach ($jsf in @('background.js', 'content-watcher.js', 'rules.js', 'obs-client.js',
-    'settings.js', 'popup.js', 'options.js', 'test-page.js')) {
+    'settings.js', 'test-page.js')) {
   node --check (Join-Path $Root $jsf)
   if ($LASTEXITCODE -ne 0) { Fail "syntax error: $jsf" }
 }
@@ -45,6 +44,13 @@ Write-Host '   JS syntax OK'
 Step 'Run tests'
 node --test (Join-Path $Root 'tests')
 if ($LASTEXITCODE -ne 0) { Fail 'tests failed.' }
+
+Step 'Build Astryx UI (popup + options)'
+if (-not (Test-Path (Join-Path $Root 'node_modules'))) { Fail 'node_modules missing: run npm install once.' }
+npm run build
+if ($LASTEXITCODE -ne 0) { Fail 'UI build failed.' }
+if (-not (Test-Path (Join-Path $Root 'dist-ui\popup.html'))) { Fail 'dist-ui\popup.html missing after build.' }
+Write-Host '   dist-ui built (popup.html, options.html, assets\)'
 
 Step "Create $ZipName"
 New-Item -ItemType Directory -Force -Path $ReleaseDir | Out-Null
@@ -55,6 +61,7 @@ New-Item -ItemType Directory -Force -Path (Join-Path $pkgDir 'icons') | Out-Null
 foreach ($rel in $required) {
   Copy-Item -Force (Join-Path $Root $rel) (Join-Path $pkgDir $rel)
 }
+Copy-Item -Recurse -Force (Join-Path $Root 'dist-ui\*') $pkgDir
 $pkgCopy = Join-Path $ReleaseDir $PkgName
 if (Test-Path $pkgCopy) { Remove-Item -Recurse -Force $pkgCopy }
 Copy-Item -Recurse -Force $pkgDir $pkgCopy

@@ -6,9 +6,13 @@ export function initialState() {
   return {
     phase: 'IDLE', // IDLE | RECORDING | RECORD_PAUSED
     owned: false, // recording was started by us (set by background after START)
+    adopted: false, // recording was started manually in OBS; we hooked onto it
+    sessionArmed: false, // OBS recording adopted or extension-started; session persists across own cuts
     foreign: false, // a recording already ran when we wanted to start
     playingTabs: {}, // tabId -> 1 while a recordable video plays there
     oneOnlyFired: false,
+    oneOnlyVideoKey: null, // tab|video the ONE_ONLY gate applies to
+    endLoops: 0,
     lastEndMs: 0,
     adActive: false,
     promptOpen: false,
@@ -46,12 +50,16 @@ export function decide(state, event, s, nowMs) {
       return { action: 'NONE' };
 
     case 'PLAY': {
-      if (s.masterMode === 'OFF') return { action: 'NONE' };
+      // Cold play autostarts recording (START below arms the session);
+      // if OBS is already recording, background adopts it before decide.
       if (s.endScope === 'ONE_ONLY' && state.oneOnlyFired) {
-        if (nowMs - state.lastEndMs <= s.oneOnlyRearmMin * 60_000) return { action: 'NONE' };
-        // else: rearmed by time, fall through to START
+        const key = tabVideoKey(event.tabId, event.videoId);
+        const sameVideo = state.oneOnlyVideoKey == null || state.oneOnlyVideoKey === key;
+        if (sameVideo && nowMs - state.lastEndMs <= s.oneOnlyRearmMin * 60_000) return { action: 'NONE' };
+        // else: rearmed by time, or a different video (next feed / new
+        // element) — the gate only ever applied to the ended video.
       }
-      if (event.recordingNow && !state.owned && state.phase !== 'RECORDING') {
+      if (event.recordingNow && !state.owned && !state.adopted && state.phase !== 'RECORDING') {
         return { action: 'NONE' }; // reduce() marks foreign
       }
       if (state.phase === 'RECORDING' || state.phase === 'RECORD_PAUSED') return { action: 'NONE' };
@@ -63,7 +71,7 @@ export function decide(state, event, s, nowMs) {
         ? withoutTab(state.playingTabs, event.tabId)
         : withoutVideo(state.playingTabs, event.tabId, event.videoId);
       if (!nonePlaying(after)) return { action: 'NONE' };
-      if (state.phase !== 'RECORDING' || !state.owned) return { action: 'NONE' };
+      if (state.phase !== 'RECORDING' || !(state.owned || state.adopted)) return { action: 'NONE' };
       const mode = event.abandoned && s.pauseMode === 'PROMPT' ? 'WAIT_X' : s.pauseMode;
       switch (mode) {
         case 'STOP_NOW': return { action: 'STOP' };
@@ -74,20 +82,30 @@ export function decide(state, event, s, nowMs) {
     }
 
     case 'ENDED': {
+      // TIMER (and legacy CONTINUOUS) ignores ends entirely.
+      if (s.endScope !== 'ONE_ONLY' && s.endScope !== 'SPLIT_EACH') return { action: 'NONE' };
       if (!nonePlaying(withoutVideo(state.playingTabs, event.tabId, event.videoId))) return { action: 'NONE' };
-      if (state.phase !== 'RECORDING' || !state.owned) return { action: 'NONE' };
-      if (s.endScope === 'ONE_ONLY') return { action: 'STOP' };
-      return { action: 'SCHEDULE', timer: 'GAP', delayMs: s.gapWindowSec * 1000 };
+      if (state.phase !== 'RECORDING' || !(state.owned || state.adopted)) return { action: 'NONE' };
+      if (s.endScope === 'SPLIT_EACH') return { action: 'STOP' };
+      // ONE_ONLY: allow oneOnlyLoops repeats after the first end, then cut off.
+      if ((state.endLoops ?? 0) < (s.oneOnlyLoops ?? 0)) return { action: 'NONE' };
+      return { action: 'SCHEDULE', timer: 'END_CUTOFF', delayMs: (s.oneOnlyBufferSec ?? 0) * 1000 };
+    }
+
+    case 'END_CUTOFF_DUE': {
+      // Imminent cutoff: stop even if a loop/another video is playing now.
+      if (state.phase === 'RECORDING' && (state.owned || state.adopted)) return { action: 'STOP' };
+      return { action: 'NONE' };
     }
 
     case 'AD_START': {
       if (s.adsMode !== 'PAUSE_WITH_BUFFER') return { action: 'NONE' };
-      if (state.phase !== 'RECORDING' || !state.owned) return { action: 'NONE' };
+      if (state.phase !== 'RECORDING' || !(state.owned || state.adopted)) return { action: 'NONE' };
       return { action: 'SCHEDULE', timer: 'AD_PAUSE', delayMs: s.adPauseDelaySec * 1000 };
     }
 
     case 'AD_PAUSE_DUE': {
-      if (state.phase === 'RECORDING' && state.owned) return { action: 'PAUSE' };
+      if (state.phase === 'RECORDING' && (state.owned || state.adopted)) return { action: 'PAUSE' };
       return { action: 'NONE' };
     }
 
@@ -103,14 +121,14 @@ export function decide(state, event, s, nowMs) {
     }
 
     case 'PAUSE_TIMEOUT': {
-      if (state.phase === 'RECORDING' && state.owned && nonePlaying(state.playingTabs)) {
+      if (state.phase === 'RECORDING' && (state.owned || state.adopted) && nonePlaying(state.playingTabs)) {
         return { action: 'STOP' };
       }
       return { action: 'NONE' };
     }
 
     case 'GAP_TIMEOUT': {
-      if (state.phase === 'RECORDING' && state.owned && nonePlaying(state.playingTabs)) {
+      if (state.phase === 'RECORDING' && (state.owned || state.adopted) && nonePlaying(state.playingTabs)) {
         return { action: 'STOP' };
       }
       return { action: 'NONE' };
@@ -120,7 +138,7 @@ export function decide(state, event, s, nowMs) {
       return { action: 'NONE' }; // auto-Keep; background closes the notification
 
     case 'MAXFILE_DUE': {
-      if (state.phase === 'RECORDING' && state.owned) return { action: 'RESTART' };
+      if (state.phase === 'RECORDING' && (state.owned || state.adopted)) return { action: 'RESTART' };
       return { action: 'NONE' };
     }
 
@@ -134,7 +152,7 @@ export function reduce(state, decision, event, nowMs, settings) {
   if (event) {
     if (event.kind === 'PLAY' && event.tabId) {
       next.playingTabs[tabVideoKey(event.tabId, event.videoId)] = 1;
-      if (event.recordingNow && !next.owned && next.phase !== 'RECORDING') next.foreign = true;
+      if (event.recordingNow && !next.owned && !next.adopted && next.phase !== 'RECORDING') next.foreign = true;
     }
     if (event.kind === 'PAUSE' && event.tabId) {
       if (event.abandoned) {
@@ -146,25 +164,37 @@ export function reduce(state, decision, event, nowMs, settings) {
     if (event.kind === 'ENDED' && event.tabId) {
       delete next.playingTabs[tabVideoKey(event.tabId, event.videoId)];
     }
-    if (event.kind === 'ENDED') next.lastEndMs = nowMs;
+    if (event.kind === 'ENDED') {
+      next.lastEndMs = nowMs;
+      if (settings && settings.endScope === 'ONE_ONLY') {
+        next.endLoops = (state.endLoops ?? 0) + 1;
+        if (event.tabId) next.oneOnlyVideoKey = tabVideoKey(event.tabId, event.videoId);
+      }
+    }
     if (event.kind === 'AD_START') next.adActive = true;
     if (event.kind === 'AD_END') next.adActive = false;
-    if (event.kind === 'REARM') next.oneOnlyFired = false;
+    if (event.kind === 'REARM') { next.oneOnlyFired = false; next.oneOnlyVideoKey = null; next.endLoops = 0; }
   }
   switch (decision.action) {
     case 'START':
       next.phase = 'RECORDING';
       next.recordStartMs = nowMs;
+      next.sessionArmed = true;
+      next.adopted = false;
       next.owned = false; // background sets true after StartRecord succeeds
       next.oneOnlyFired = false;
+      next.oneOnlyVideoKey = null;
+      next.endLoops = 0;
       break;
     case 'STOP':
       next.phase = 'IDLE';
       next.owned = false;
+      next.adopted = false; // sessionArmed persists: next PLAY may START a new file
       next.foreign = false;
       next.promptOpen = false;
       next.adActive = false;
-      if (event && event.kind === 'ENDED' && settings && settings.endScope === 'ONE_ONLY') {
+      if (event && (event.kind === 'ENDED' || event.kind === 'END_CUTOFF_DUE')
+        && settings && settings.endScope === 'ONE_ONLY') {
         next.oneOnlyFired = true;
       }
       break;
