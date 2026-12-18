@@ -49,6 +49,16 @@ export async function currentHost() {
   }
 }
 
+export async function currentTabId() {
+  if (!HAS_CHROME) return null; // preview: no real tab, hooks list stays empty
+  try {
+    const [tab] = await chrome.tabs.query({active: true, currentWindow: true});
+    return tab?.id ?? null;
+  } catch {
+    return null;
+  }
+}
+
 export function openOptionsPage() {
   if (HAS_CHROME) chrome.runtime.openOptionsPage();
 }

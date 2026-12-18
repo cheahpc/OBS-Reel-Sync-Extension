@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "OBS Auto Start/Stop Recording",
-  "version": "0.1.0",
-  "description": "Start and stop OBS Studio recording automatically from browser video playback.",
+  "name": "OBS Reel Sync",
+  "version": "0.2.0",
+  "description": "OBS recording automation: start and stop OBS Studio recording automatically from browser video playback.",
   "permissions": ["storage", "notifications", "alarms", "activeTab", "scripting"],
   "host_permissions": ["<all_urls>"],
   "background": {
@@ -16,7 +16,7 @@
   },
   "action": {
     "default_popup": "popup.html",
-    "default_title": "OBS Auto Record",
+    "default_title": "OBS Reel Sync",
     "default_icon": {
       "16": "icons/icon16.png",
       "48": "icons/icon48.png",

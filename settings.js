@@ -3,6 +3,7 @@
 export const STORE_KEY = 'obs-auto-record:v1';
 
 export const DEFAULTS = {
+  enabled: true, // master toggle; false drops OBS-AUTO events and dulls the icon
   dryRun: false, // rehearsal only, toggled in the settings page
   pauseMode: 'WAIT_X', // STOP_NOW | WAIT_X | KEEP | PROMPT
   pauseGraceSec: 30,

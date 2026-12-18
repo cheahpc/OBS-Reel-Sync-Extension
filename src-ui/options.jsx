@@ -12,6 +12,7 @@ import {Button} from '@astryxdesign/core/Button';
 import {Divider} from '@astryxdesign/core/Divider';
 import {Card} from '@astryxdesign/core/Card';
 import {TabList, Tab} from '@astryxdesign/core/TabList';
+import {Icon} from '@astryxdesign/core/Icon';
 import {useToast} from '@astryxdesign/core/Toast';
 import {getSettings, setSettings} from '../settings.js';
 import {themes} from '../astryx-themes.js';
@@ -19,6 +20,18 @@ import {SETTINGS_STORE, HAS_CHROME, send} from './ext.js';
 import ThemeProvider, {useTheme} from './ThemeProvider.jsx';
 
 const sel = (pairs) => pairs.map(([value, label]) => ({value, label}));
+
+// Version + logo from the extension manifest (preview falls back to 0.2.0 / no logo).
+function extVersion() {
+  if (!HAS_CHROME) return '0.2.0';
+  try {
+    return chrome.runtime.getManifest?.()?.version || '0.2.0';
+  } catch {
+    return '0.2.0';
+  }
+}
+const VERSION = extVersion();
+const LOGO_URL = HAS_CHROME ? chrome.runtime.getURL('icons/logo.png') : null;
 
 // key, label, kind, options/placeholder/units, help text, disabledWhen(settings)->true|string
 const SECTIONS = [
@@ -130,6 +143,7 @@ const SECTIONS = [
   },
   {
     title: 'Sites',
+    icon: 'eyeSlash',
     desc: 'The extension never watches these sites.',
     fields: [
       ['siteBlocklist', 'Blocked sites', 'text', 'youtube.com, example.com',
@@ -147,10 +161,10 @@ const OBS_FIELDS = [
 ];
 
 const TABS = [
-  {value: 'general', label: 'General', sections: ['How it hooks', 'Test player']},
-  {value: 'playback', label: 'Playback', sections: ['On Pause', 'On End']},
-  {value: 'ads', label: 'Ads & Trigger', sections: ['Ads', 'Trigger filter']},
-  {value: 'connection', label: 'Connection', sections: ['Sites']},
+  {value: 'general', label: 'General', icon: 'info', sections: ['How it hooks', 'Test player']},
+  {value: 'playback', label: 'Playback', icon: 'clock', sections: ['On Pause', 'On End']},
+  {value: 'ads', label: 'Ads & Trigger', icon: 'funnel', sections: ['Ads', 'Trigger filter']},
+  {value: 'connection', label: 'Connection', icon: 'wrench', sections: ['Sites']},
 ];
 
 const THEME_LABELS = {
@@ -158,9 +172,12 @@ const THEME_LABELS = {
   gothic: 'Gothic (dark)', matcha: 'Matcha', stone: 'Stone', y2k: 'Y2K',
 };
 
-function Field({field, settings, drafts, setDrafts, save, onFocus, onBlur}) {
+function Field({field, settings, drafts, setDrafts, save, onFocus, onBlur, locked = false}) {
   const [key, label, kind, extra, description, disabledWhen, tooltip] = field;
   const disabledMessage = disabledWhen ? disabledWhen(settings) : false;
+  // Offline lock beats per-field rules; connection fields never get locked.
+  const lockMessage = locked ? 'Settings locked — reconnect OBS or re-enable OBS Reel Sync in the popup'
+    : typeof disabledMessage === 'string' ? disabledMessage : undefined;
 
   if (kind === 'select') {
     const isBool = typeof settings[key] === 'boolean';
@@ -171,6 +188,8 @@ function Field({field, settings, drafts, setDrafts, save, onFocus, onBlur}) {
         description={description ?? undefined}
         options={extra}
         value={isBool ? String(settings[key]) : settings[key]}
+        isDisabled={locked}
+        disabledMessage={lockMessage}
         onChange={(value) => save(key, isBool ? value === 'true' : value)}
       />
     );
@@ -187,8 +206,8 @@ function Field({field, settings, drafts, setDrafts, save, onFocus, onBlur}) {
         value={settings[key] ?? 0}
         onFocus={onFocus}
         onBlur={onBlur}
-        isDisabled={typeof disabledMessage === 'string'}
-        disabledMessage={typeof disabledMessage === 'string' ? disabledMessage : undefined}
+        isDisabled={locked || typeof disabledMessage === 'string'}
+        disabledMessage={lockMessage}
         onChange={(value) => save(key, value)}
       />
     );
@@ -204,6 +223,8 @@ function Field({field, settings, drafts, setDrafts, save, onFocus, onBlur}) {
       description={description ?? undefined}
       placeholder={extra}
       hasClear={kind === 'password'}
+      isDisabled={locked}
+      disabledMessage={lockMessage}
       value={draftValue}
       onChange={(value) => setDrafts((d) => ({...d, [key]: value}))}
       onEnter={() => {
@@ -249,7 +270,7 @@ const STEP_BADGE = {
   fail: ['error', 'Failed'],
 };
 
-function SectionBlock({section, settings, drafts, setDrafts, save, onFieldFocus, onFieldBlur, header, footer}) {
+function SectionBlock({section, settings, drafts, setDrafts, save, onFieldFocus, onFieldBlur, header, footer, locked = false}) {
   // `pairs` = multiple left-right rows; legacy `pair` = one row (backward compat).
   const pairsList = section.pairs ?? (section.pair ? [section.pair] : []);
   const pairByKey = new Map();
@@ -266,11 +287,15 @@ function SectionBlock({section, settings, drafts, setDrafts, save, onFieldFocus,
       save={save}
       onFocus={onFieldFocus ? () => onFieldFocus(field[0]) : undefined}
       onBlur={onFieldBlur}
+      locked={locked}
     />
   );
   return (
     <VStack gap={2}>
-      <Heading level={2}>{section.title}</Heading>
+      <HStack gap={1} vAlign="center">
+        {section.icon && <Icon icon={section.icon} size="sm" />}
+        <Heading level={2}>{section.title}</Heading>
+      </HStack>
       <Text type="supporting">{section.desc}</Text>
       {header}
       {section.fields.map((field) => {
@@ -616,7 +641,7 @@ const TEST_CAP_SEC = 240; // ~4 minutes, same synthetic-end cap as test-page.js
 
 // Inline mockup test player (General tab): plays sample videos and drives
 // the background automation with OBS-AUTO events for real, like test-page.
-function InlineTestPlayer() {
+function InlineTestPlayer({locked = false}) {
   const videoRef = useRef(null);
   const capFiredRef = useRef(false);
   const adTimerRef = useRef(null);
@@ -634,6 +659,7 @@ function InlineTestPlayer() {
     } catch { /* context gone; ignore */ }
   }
   function sendEvent(eventName, extra) {
+    if (locked) return; // offline: native controls may play, automation stays silent
     sendBg({type: 'OBS-AUTO', event: eventName, videoId: 'test-player', ...(extra || {})});
   }
   function log(msg) {
@@ -800,11 +826,11 @@ function InlineTestPlayer() {
         )}
       </div>
       <HStack gap={2} wrap="wrap">
-        <Button label={isPlaying ? 'Pause' : 'Play'} onClick={togglePlay} />
-        <Button label="Simulate Ad" isDisabled={adRemaining != null} onClick={simulateAd} />
-        <Button label="Next sample" onClick={nextSample} />
-        <Button label="Simulate end" onClick={simulateEnd} />
-        <Button label="Reset" onClick={resetPlayer} />
+        <Button label={isPlaying ? 'Pause' : 'Play'} isDisabled={locked} onClick={togglePlay} />
+        <Button label="Simulate Ad" isDisabled={locked || adRemaining != null} onClick={simulateAd} />
+        <Button label="Next sample" isDisabled={locked} onClick={nextSample} />
+        <Button label="Simulate end" isDisabled={locked} onClick={simulateEnd} />
+        <Button label="Reset" isDisabled={locked} onClick={resetPlayer} />
       </HStack>
       <Text type="label">Player events</Text>
       <div style={monoStyle}>{evlog.length > 0 ? evlog.join('\n') : '(no player events yet — press Play)'}</div>
@@ -869,6 +895,20 @@ function Options() {
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Live lock/unlock: poll STATUS so closing/opening OBS while this page
+  // stays open flips the lock within seconds (no badge flicker: STATUS
+  // snapshot, not a fresh test).
+  useEffect(() => {
+    const id = setInterval(async () => {
+      const res = await send('OBS-AUTO-STATUS');
+      if (!res?.status) return;
+      if (settingsRef.current?.dryRun === true) setConnStatus('dry');
+      else if (!busy) setConnStatus(res.status.connected ? 'connected' : 'offline');
+    }, 5000);
+    return () => clearInterval(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [busy]);
 
   async function runDiagnostics(knownTestRes) {
     const eff = (key) => draftsRef.current[key] ?? settingsRef.current?.[key] ?? '';
@@ -1017,6 +1057,10 @@ function Options() {
   if (!settings) return null;
 
   const activeTab = TABS.find((t) => t.value === tab);
+  // Locked when OBS is offline, or when the popup toggle is off (unless
+  // dry-run rehearsal). Connection fields stay editable — they are how the
+  // user reconnects.
+  const locked = connStatus === 'offline' || (settings.enabled === false && !settings.dryRun);
   const connBadge = {
     checking: ['info', 'Checking…'],
     connected: ['success', 'Connected'],
@@ -1027,11 +1071,22 @@ function Options() {
   return (
     <VStack gap={4} padding={4} style={{maxWidth: 760, marginInline: 'auto'}}>
       <VStack gap={1}>
-        <Heading level={1}>OBS Auto Record — Settings</Heading>
+        <HStack gap={2} vAlign="center">
+          {LOGO_URL && <img src={LOGO_URL} alt="" width={40} height={40} style={{borderRadius: 8}} />}
+          <Heading level={1}>OBS Reel Sync — Settings</Heading>
+          <Badge variant="info" label={`v${VERSION}`} />
+        </HStack>
         <Text type="supporting">
           Changes save immediately (text fields save on Enter) and apply to the popup and
           background automation right away.
         </Text>
+        {locked && (
+          <Text type="supporting">
+            {connStatus === 'offline'
+              ? 'OBS is offline — settings are locked until it reconnects. Open the Connection tab, fix the URL/password if needed, and press Connect OBS.'
+              : 'OBS Reel Sync is turned off in the popup — settings are locked until it is turned back on (enabling Dry-run also unlocks them).'}
+          </Text>
+        )}
       </VStack>
 
       <HStack gap={2} vAlign="end" wrap="wrap">
@@ -1040,6 +1095,8 @@ function Options() {
           options={Object.keys(themes).map((s) => ({value: s, label: THEME_LABELS[s] ?? s}))}
           value={slug}
           onChange={setSlug}
+          isDisabled={locked}
+          disabledMessage="Settings locked — reconnect OBS or re-enable OBS Reel Sync in the popup"
           width={240}
         />
       </HStack>
@@ -1055,6 +1112,7 @@ function Options() {
             key={t.value}
             value={t.value}
             label={t.label}
+            icon={<Icon icon={t.icon} size="sm" />}
             panelId={`panel-${t.value}`}
             endContent={
               t.value === 'connection' && connStatus === 'connected' ? (
@@ -1138,6 +1196,7 @@ function Options() {
                 save={save}
                 onFieldFocus={setFocusField}
                 onFieldBlur={() => setFocusField(null)}
+                locked={locked}
                 header={
                   title === 'On End' ? (
                     <EndModeMockup
@@ -1163,7 +1222,7 @@ function Options() {
                       focusField={focusField}
                     />
                   ) : title === 'Test player' ? (
-                    <InlineTestPlayer />
+                    <InlineTestPlayer locked={locked} />
                   ) : null
                 }
               />
@@ -1171,6 +1230,25 @@ function Options() {
           ))}
         </VStack>
       </div>
+
+      <Divider />
+      <Card padding={3}>
+        <VStack gap={2}>
+          <HStack gap={1} vAlign="center">
+            <Icon icon="info" size="sm" />
+            <Heading level={2}>About</Heading>
+          </HStack>
+          <HStack gap={3} vAlign="center">
+            {LOGO_URL && <img src={LOGO_URL} alt="" width={48} height={48} style={{borderRadius: 8}} />}
+            <VStack gap={0}>
+              <Text weight="semibold">OBS Reel Sync</Text>
+              <Text type="supporting">Version {VERSION}</Text>
+              <Text type="supporting">Author: OBS Reel Sync Project</Text>
+              <Text type="supporting">Starts and stops OBS Studio recording from browser video playback (OBS WebSocket v5).</Text>
+            </VStack>
+          </HStack>
+        </VStack>
+      </Card>
     </VStack>
   );
 }

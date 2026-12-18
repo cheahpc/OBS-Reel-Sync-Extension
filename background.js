@@ -57,10 +57,27 @@ export function createController(deps) {
       deps.log(line);
     },
 
-    _badge() {
-      const text = this.state.phase === 'RECORDING' ? 'REC'
+    _badge(s) {
+      // Dull wins over phase: a queued START sets phase RECORDING while
+      // OBS is unreachable (or automation is disabled), and REC must never
+      // show then. Dry-run has no client by design, so it is never dull.
+      const dull = !!s && !this._dry(s) && (s.enabled === false || !this.lastStatus.connected);
+      const text = dull ? ''
+        : this.state.phase === 'RECORDING' ? 'REC'
         : this.state.phase === 'RECORD_PAUSED' ? 'II' : '';
-      deps.badge(text);
+      deps.badge(text, dull ? 'dull' : 'ready');
+    },
+
+    // OBS unreachable: presentation goes offline (badge/icon/status) but
+    // state is kept — queued intents replay on reconnect and the next
+    // successful poll re-adopts whatever OBS is actually doing.
+    _markOffline(s) {
+      this.lastStatus = { connected: false, recording: false, paused: false };
+      this._badge(s);
+    },
+
+    async handleObsDisconnected() {
+      this._markOffline(await this._settings());
     },
 
     _clientFor(s) {
@@ -79,8 +96,12 @@ export function createController(deps) {
         this._clientCreds = creds;
         this._client = deps.createClient(creds);
         this._client.connect().then(
-          () => { this._notifiedDown = false; },
-          () => this._notifyDown(s),
+          () => {
+            this._notifiedDown = false;
+            this.lastStatus = { ...this.lastStatus, connected: true };
+            this._badge(s);
+          },
+          () => { this._notifyDown(s); this._markOffline(s); },
         );
       }
       return this._client;
@@ -127,7 +148,7 @@ export function createController(deps) {
       if (this._notifiedDown || this._dry(s)) return;
       this._notifiedDown = true;
       deps.notify.show({
-        title: 'OBS Auto Record: OBS unreachable',
+        title: 'OBS Reel Sync: OBS unreachable',
         message: `Could not reach OBS at ${s.obsUrl}. Start OBS with the WebSocket server on; pending actions run on reconnect.`,
         buttons: [],
       });
@@ -146,7 +167,8 @@ export function createController(deps) {
         this.lastStatus = st;
         return st.recording;
       } catch {
-        return this.lastStatus.recording;
+        this._markOffline(s);
+        return false;
       }
     },
 
@@ -191,13 +213,14 @@ export function createController(deps) {
           phase: this.state.phase, owned: this.state.owned,
           adopted: this.state.adopted === true, sessionArmed: this.state.sessionArmed === true,
           foreign: this.state.foreign, oneOnlyFired: this.state.oneOnlyFired === true,
+          playingTabs: this.state.playingTabs,
           status: this.lastStatus, dryLog: this.dryLog.slice(-20),
         };
       }
       if (msg.type === 'OBS-AUTO-GET-SETTINGS') return this._settings();
       if (msg.type === 'OBS-AUTO-REARM') {
         this.state = reduce(this.state, { action: 'NONE' }, { kind: 'REARM' }, now());
-        this._badge();
+        this._badge(await this._settings());
         return { ok: true };
       }
       if (msg.type === 'OBS-AUTO-TEST') return this.testConnection();
@@ -213,6 +236,9 @@ export function createController(deps) {
       if (msg.type !== 'OBS-AUTO' || !msg.event) return undefined;
 
       const s = await this._settings();
+      // Master toggle off: page events do nothing (no rules, no client).
+      // STATUS/REARM/STOP/TEST above keep working as diagnostics/control.
+      if (s.enabled === false) { this._badge(s); return undefined; }
       const tabId = String(sender.tabId ?? msg.tabId ?? 'page');
       const event = toRuleEvent(msg, tabId);
       if (!event) return undefined;
@@ -281,7 +307,7 @@ export function createController(deps) {
           await this._doStop(s, { action: 'STOP' });
         }
       }
-      this._badge();
+      this._badge(s);
       return { ok: true };
     },
 
@@ -332,7 +358,7 @@ export function createController(deps) {
                 this.state = { ...this.state, adopted: true, sessionArmed: true, phase: 'RECORDING', foreign: false, startExpect: false };
               } else {
                 this.state = freshState();
-                deps.notify.show({ title: 'OBS Auto Record: start failed', message: String(e?.message ?? e), buttons: [] });
+                deps.notify.show({ title: 'OBS Reel Sync: start failed', message: String(e?.message ?? e), buttons: [] });
               }
             }
           }
@@ -364,7 +390,7 @@ export function createController(deps) {
                 await this._doStop(s, decision);
                 this.state = { ...this.state, phase: 'RECORD_PAUSED', owned: false, pausedByUs: false };
               } else {
-                deps.notify.show({ title: 'OBS Auto Record: pause failed', message: String(e?.message ?? e), buttons: [] });
+                deps.notify.show({ title: 'OBS Reel Sync: pause failed', message: String(e?.message ?? e), buttons: [] });
               }
             }
           }
@@ -381,13 +407,13 @@ export function createController(deps) {
               await this._clientFor(s).startRecord();
               this.state = { ...this.state, owned: true };
             } catch (e) {
-              deps.notify.show({ title: 'OBS Auto Record: resume failed', message: String(e?.message ?? e), buttons: [] });
+              deps.notify.show({ title: 'OBS Reel Sync: resume failed', message: String(e?.message ?? e), buttons: [] });
             }
           } else {
             try {
               await this._clientFor(s).resumeRecord();
             } catch (e) {
-              deps.notify.show({ title: 'OBS Auto Record: resume failed', message: String(e?.message ?? e), buttons: [] });
+              deps.notify.show({ title: 'OBS Reel Sync: resume failed', message: String(e?.message ?? e), buttons: [] });
             }
           }
           break;
@@ -399,7 +425,7 @@ export function createController(deps) {
           } else {
             if (this._promptId) deps.notify.close(this._promptId);
             this._promptId = deps.notify.show({
-              title: 'OBS Auto Record: video paused',
+              title: 'OBS Reel Sync: video paused',
               message: 'Keep recording or stop it?',
               buttons: [{ title: 'Keep' }, { title: 'Stop' }],
             });
@@ -445,7 +471,7 @@ export function createController(deps) {
           break;
         }
       }
-      this._badge();
+      this._badge(s);
     },
 
     async _doStop(s, decision) {
@@ -457,7 +483,7 @@ export function createController(deps) {
       try {
         await client.stopRecord();
       } catch (e) {
-        deps.notify.show({ title: 'OBS Auto Record: stop failed', message: String(e?.message ?? e), buttons: [] });
+        deps.notify.show({ title: 'OBS Reel Sync: stop failed', message: String(e?.message ?? e), buttons: [] });
       }
     },
 
@@ -466,22 +492,34 @@ export function createController(deps) {
       this.state = { ...reduce(this.state, { action: 'STOP' }, { kind: 'PAUSE_TIMEOUT' }, now(), s), sessionArmed: false };
       if (!this._dry(s)) await this._doStop(s, { action: 'STOP' });
       else this._log({ event: 'MANUAL', decision: 'WOULD-STOP recording' });
-      this._badge();
+      this._badge(s);
       return { ok: true };
     },
 
     async _poll() {
       const s = await this._settings();
       if (this._dry(s)) return;
+      // Disabled: dull badge only, and do not even create a client.
+      if (s.enabled === false) { this._badge(s); return; }
       // Lazily (re)create after SW restart: bailing on null _client left
       // lastStatus stale forever (POLL woke the SW but poll exited).
       const client = this._clientFor(s);
       if (!client) return;
+      // Revive after a drop-from-connected, throttled to 60s: every failed
+      // handshake logs an unsilenceable browser console error, so poll
+      // must not hammer a dead port every 5s. Never-connected clients are
+      // left to PLAY/test actions (no spam while OBS was always off).
+      if (!client.connected && client._everConnected
+        && now() - (this._lastPollRetryMs || 0) > 60000) {
+        this._lastPollRetryMs = now();
+        try { await client.connect(); } catch { /* getStatus below marks offline */ }
+      }
       let st;
       try {
         st = await client.getStatus();
       } catch {
-        return; // OBS gone; reconnect loop owns recovery
+        this._markOffline(s); // OBS gone; state kept, poll/user action owns recovery
+        return;
       }
       this.lastStatus = st;
       if (this._splitAd) {
@@ -504,7 +542,7 @@ export function createController(deps) {
         // Stopped in OBS by hand: human wins, step back.
         this.state = freshState();
         deps.notify.show({
-          title: 'OBS Auto Record: you took over',
+          title: 'OBS Reel Sync: you took over',
           message: 'Recording was stopped in OBS. Automation stepped back.',
           buttons: [],
         });
@@ -512,12 +550,12 @@ export function createController(deps) {
         // Paused in OBS by hand: human wins, step back.
         this.state = freshState();
         deps.notify.show({
-          title: 'OBS Auto Record: you took over',
+          title: 'OBS Reel Sync: you took over',
           message: 'Recording was paused in OBS. Automation stepped back.',
           buttons: [],
         });
       }
-      this._badge();
+      this._badge(s);
     },
 
     async testConnection() {
@@ -528,8 +566,10 @@ export function createController(deps) {
         await client.connect();
         const st = await client.getStatus();
         this.lastStatus = st;
+        this._badge(s);
         return { ok: true, recording: st.recording };
       } catch (e) {
+        this._markOffline(s);
         return { ok: false, error: String(e?.message ?? e) };
       }
     },
@@ -548,13 +588,14 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.id) {
         url,
         password,
         onEvent: (e) => {
-          if (e.type === 'record-state') {
+          if (e.type === 'record-state' || e.type === 'obs-reconnected') {
             void controller.handleAlarm('POLL'); // re-read status, catch manual changes
           } else if (e.type === 'obs-disconnected') {
+            void controller.handleObsDisconnected(); // grey icon, drop REC badge
             chrome.notifications.create('obs-down', {
               type: 'basic',
               iconUrl: 'icons/icon128.png',
-              title: 'OBS Auto Record: disconnected',
+              title: 'OBS Reel Sync: disconnected',
               message: 'Retrying in the background; pending actions run on reconnect.',
             });
           }
@@ -600,7 +641,14 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.id) {
       close: (id) => chrome.notifications.clear(id),
     },
     log: () => {},
-    badge: (text) => chrome.action.setBadgeText({ text }),
+    badge: (text, state) => {
+      chrome.action.setBadgeText({ text });
+      chrome.action.setIcon({
+        path: state === 'ready'
+          ? { 16: 'icons/icon16.png', 48: 'icons/icon48.png', 128: 'icons/icon128.png' }
+          : { 16: 'icons/icon16-grey.png', 48: 'icons/icon48-grey.png', 128: 'icons/icon128-grey.png' },
+      });
+    },
     sendTab: (tabId, frameId, msg) => {
       try {
         const p = frameId != null

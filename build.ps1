@@ -29,6 +29,8 @@ Step 'Validate package'
 $required = @('manifest.json', 'background.js', 'content-watcher.js', 'rules.js',
   'obs-client.js', 'settings.js', 'test-page.html', 'test-page.js',
   'icons\icon16.png', 'icons\icon48.png', 'icons\icon128.png',
+  'icons\icon16-grey.png', 'icons\icon48-grey.png', 'icons\icon128-grey.png',
+  'icons\logo.png', 'icons\logo.svg',
   'README.md', 'CHANGELOG.md', 'install.cmd', 'diagnose.cmd')
 foreach ($rel in $required) {
   if (-not (Test-Path (Join-Path $Root $rel))) { Fail "missing: $rel" }

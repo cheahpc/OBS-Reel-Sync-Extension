@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createController } from '../background.js';
 
 const DEFAULTS = {
+  enabled: true,
   pauseMode: 'WAIT_X', pauseGraceSec: 30,
   endScope: 'TIMER', gapWindowSec: 60, maxFileMinutes: 0,
   oneOnlyLoops: 0, oneOnlyBufferSec: 0, oneOnlyRearmMin: 5,
@@ -35,6 +36,7 @@ function fakes(settingsOverrides = {}, statusSeed = { connected: true, recording
   const notify = { shown: [], closed: [], show(opts) { this.shown.push(opts); return `n${this.shown.length}`; }, close(id) { this.closed.push(id); } };
   const tabMsgs = [];
   const log = [];
+  const badgeCalls = [];
   const ctl = createController({
     loadSettings: async () => ({ ...settings }),
     createClient: () => { created += 1; return client; },
@@ -42,12 +44,12 @@ function fakes(settingsOverrides = {}, statusSeed = { connected: true, recording
     sendTab: (tabId, frameId, msg) => tabMsgs.push({ tabId, frameId, msg }),
     broadcastRescan: () => { rescans += 1; },
     log: (e) => log.push(e),
-    badge: () => {},
+    badge: (text, state) => badgeCalls.push([text, state]),
     now: () => 1_000_000,
   });
   // Simulate the user hitting Record in OBS: status flips, poll adopts it.
   const arm = async () => { client.status.recording = true; await ctl.handleAlarm('POLL'); };
-  return { ctl, client, alarms, notify, log, tabMsgs, arm, created: () => created, rescans: () => rescans };
+  return { ctl, client, alarms, notify, log, tabMsgs, badgeCalls, arm, created: () => created, rescans: () => rescans };
 }
 
 test('poll adopts a manually-started OBS recording (armed, RECORDING, not foreign)', async () => {
@@ -600,4 +602,66 @@ test('duplicate alarm delivery: second fire is a no-op (END_CUTOFF, PAUSE, AD_PA
   await ctl.handleAlarm('MAXFILE'); // duplicate backstop delivery: not due yet
   assert.equal(client.calls.filter((c) => c === 'StopRecord').length, stops0 + 1);
   assert.equal(client.calls.filter((c) => c === 'StartRecord').length, starts0 + 1);
+});
+
+test('offline: badge never shows REC; failed poll/test/disconnect mark offline, state kept', async () => {
+  const fx = fakes();
+  await fx.arm();
+  await fx.ctl.handleMessage({ type: 'OBS-AUTO', event: 'PLAY', videoId: 'v1' }, { tabId: 7 });
+  assert.deepEqual(fx.badgeCalls.at(-1), ['REC', 'ready']);
+
+  const okStatus = fx.client.getStatus.bind(fx.client);
+  fx.client.getStatus = async () => { throw new Error('OBS not connected'); };
+  await fx.ctl.handleAlarm('POLL');
+  assert.deepEqual(fx.badgeCalls.at(-1), ['', 'dull']); // greyed, REC gone
+  assert.equal(fx.ctl.lastStatus.connected, false);
+  assert.equal(fx.ctl.state.phase, 'RECORDING'); // state kept for reconnect
+  assert.equal(fx.ctl.state.adopted, true);
+
+  fx.client.getStatus = okStatus; // OBS back, still recording
+  await fx.ctl.handleAlarm('POLL');
+  assert.deepEqual(fx.badgeCalls.at(-1), ['REC', 'ready']);
+
+  fx.client.getStatus = async () => { throw new Error('OBS not connected'); };
+  assert.equal((await fx.ctl.testConnection()).ok, false);
+  assert.deepEqual(fx.badgeCalls.at(-1), ['', 'dull']);
+
+  await fx.ctl.handleObsDisconnected();
+  assert.equal(fx.ctl.lastStatus.connected, false);
+  assert.deepEqual(fx.badgeCalls.at(-1), ['', 'dull']);
+});
+
+test('offline cold PLAY: queued start sets phase but badge stays offline (no REC)', async () => {
+  const fx = fakes();
+  fx.client.connect = async () => { throw new Error('ECONNREFUSED'); };
+  fx.client.getStatus = async () => { throw new Error('OBS not connected'); };
+  fx.client.startRecord = async () => ({ ok: true, queued: true });
+  await fx.ctl.handleMessage({ type: 'OBS-AUTO', event: 'PLAY', videoId: 'v1' }, { tabId: 7 });
+  assert.equal(fx.ctl.state.phase, 'RECORDING');
+  assert.equal(fx.ctl.lastStatus.connected, false);
+  assert.deepEqual(fx.badgeCalls.at(-1), ['', 'dull']);
+});
+
+test('enabled:false drops PLAY (no StartRecord, no client), badge dull; TEST still works', async () => {
+  const fx = fakes({ enabled: false });
+  const res = await fx.ctl.handleMessage({ type: 'OBS-AUTO', event: 'PLAY', videoId: 'v1' }, { tabId: 7 });
+  assert.equal(res, undefined);
+  assert.ok(!fx.client.calls.includes('StartRecord'));
+  assert.equal(fx.created(), 0); // dropped before _currentRecording creates a client
+  assert.deepEqual(fx.badgeCalls.at(-1), ['', 'dull']);
+
+  await fx.ctl.handleAlarm('POLL'); // disabled poll: dull badge, still no client
+  assert.equal(fx.created(), 0);
+  assert.deepEqual(fx.badgeCalls.at(-1), ['', 'dull']);
+
+  assert.equal((await fx.ctl.testConnection()).ok, true); // diagnostic path unaffected
+  assert.deepEqual(fx.badgeCalls.at(-1), ['', 'dull']); // connected but disabled stays dull
+});
+
+test('STATUS includes playingTabs', async () => {
+  const fx = fakes();
+  await fx.ctl.handleMessage({ type: 'OBS-AUTO', event: 'PLAY', videoId: 'v1' }, { tabId: 7 });
+  const res = await fx.ctl.handleMessage({ type: 'OBS-AUTO-STATUS' });
+  assert.deepEqual(res.playingTabs, fx.ctl.state.playingTabs);
+  assert.ok(Object.keys(res.playingTabs).length > 0);
 });

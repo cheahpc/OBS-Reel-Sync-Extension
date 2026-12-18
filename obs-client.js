@@ -45,6 +45,7 @@ export class ObsClient {
     this._intentMaxAgeMs = intentMaxAgeMs;
     this._intent = null; // at most one queued {method, ts}
     this._reconnecting = false;
+    this._everConnected = false; // distinguishes drop-after-connect from never-connected
     this.supportsPause = true;
   }
 
@@ -140,13 +141,18 @@ export class ObsClient {
       socket.onopen = () => { /* server speaks first with Hello */ };
       socket.onerror = () => done(reject, new Error('OBS socket error'));
       socket.onclose = () => {
+        const wasIdentified = this._identified;
         this._identified = false;
         if (this._manualClose) {
           done(resolve, undefined); // disconnect() during handshake
           return;
         }
         done(reject, new Error('OBS socket closed during handshake'));
-        this._onUnexpectedClose();
+        // Only a drop-after-connect spawns the retry loop. A failed
+        // handshake must not: each new WebSocket to a dead port logs a
+        // console error the browser cannot be silenced from JS, so
+        // retry cadence is capped here and revived by poll/user action.
+        if (wasIdentified) this._onUnexpectedClose();
       };
       socket.onmessage = async (ev) => {
         let msg;
@@ -166,6 +172,7 @@ export class ObsClient {
             if (m.op === 2) {
               socket.onmessage = (ev3) => this._onMessage(ev3);
               this._identified = true;
+              this._everConnected = true;
               done(resolve, undefined);
             } else {
               prev(ev2);
@@ -223,8 +230,11 @@ export class ObsClient {
     this._onEvent({ type: 'obs-disconnected' });
     (async () => {
       try {
-        for (let i = 0; ; i++) {
-          await sleep(this._backoffMs[Math.min(i, this._backoffMs.length - 1)]);
+        // Bounded: one pass over the backoff list, then stop. Background
+        // poll (throttled) or a user action revives the connection later;
+        // retrying a dead port forever just floods the SW console.
+        for (let i = 0; i < this._backoffMs.length; i++) {
+          await sleep(this._backoffMs[i]);
           if (this._manualClose) return;
           try {
             await this._openOnce();
