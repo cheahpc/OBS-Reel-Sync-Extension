@@ -1,6 +1,7 @@
 node_modules/
 dist-ui/
 .superpowers/
+.playwright-mcp/
 *.log
 .DS_Store
-release/OBS-Auto-Record-v*/
+release/
