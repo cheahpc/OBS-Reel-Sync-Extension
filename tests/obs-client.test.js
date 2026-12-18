@@ -6,7 +6,9 @@ import { ObsClient, buildAuthResponse } from '../obs-client.js';
 // Fresh fake socket per createSocket() call; server drives the latest one.
 function makeFactory() {
   const pairs = [];
-  const factory = () => {
+  const urls = [];
+  const factory = (url) => {
+    urls.push(url);
     const inbox = [];
     const socket = {
       readyState: 0,
@@ -25,7 +27,7 @@ function makeFactory() {
     },
     drop() { const p = pairs[pairs.length - 1]; p.socket.readyState = 3; p.socket.onclose?.({}); },
   };
-  return { factory, server, pairs };
+  return { factory, server, pairs, urls };
 }
 
 async function waitFor(pred) {
@@ -73,6 +75,15 @@ function newClient(fx, opts = {}) {
     ...opts,
   });
 }
+
+test('localhost URL is normalized to 127.0.0.1 before dialing', async () => {
+  const fx = makeFactory();
+  const client = newClient(fx); // ws://localhost:4455
+  const p = client.connect();
+  p.catch(() => {});
+  assert.equal(fx.urls[0], 'ws://127.0.0.1:4455/');
+  client.disconnect();
+});
 
 test('auth response matches known vector', async () => {
   const secret = createHash('sha256').update(`pw${SALT}`).digest('base64');

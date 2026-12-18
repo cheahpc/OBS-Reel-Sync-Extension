@@ -26,7 +26,7 @@ test('defaults match spec', async () => {
   assert.equal(s.resumeEarlySec, 2);
   assert.equal(s.promptTimeoutSec, 60);
   assert.equal(s.triggerStrictness, 'STRICT');
-  assert.equal(s.obsUrl, 'ws://localhost:4455');
+  assert.equal(s.obsUrl, 'ws://127.0.0.1:4455');
 });
 
 test('legacy DRY_RUN mode migrates to dryRun toggle; masterMode stripped', async () => {

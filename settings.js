@@ -17,7 +17,7 @@ export const DEFAULTS = {
   resumeEarlySec: 2,
   promptTimeoutSec: 60,
   triggerStrictness: 'STRICT', // STRICT | LOOSE
-  obsUrl: 'ws://localhost:4455',
+  obsUrl: 'ws://127.0.0.1:4455',
   obsPassword: '',
   minClipSec: 30,
   oneOnlyRearmMin: 5,

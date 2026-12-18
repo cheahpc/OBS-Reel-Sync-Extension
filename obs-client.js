@@ -25,12 +25,25 @@ export async function buildAuthResponse(password, salt, challenge) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// "localhost" often resolves to IPv6 ::1 first (Windows), which OBS does
+// not listen on: Chrome logs a failed-attempt error before falling back
+// to 127.0.0.1 and connecting. Dial IPv4 directly to avoid it.
+function normalizeUrl(url) {
+  try {
+    const u = new URL(url);
+    if (u.hostname === 'localhost') u.hostname = '127.0.0.1';
+    return u.href;
+  } catch {
+    return url;
+  }
+}
+
 export class ObsClient {
   constructor({
     url, password, createSocket, openTimeoutMs = 10000, requestTimeoutMs = 10000,
     backoffMs = [1000, 2000, 5000, 10000, 30000], onEvent, intentMaxAgeMs = 30000,
   } = {}) {
-    this._url = url;
+    this._url = normalizeUrl(url);
     this._password = password;
     this._createSocket = createSocket ?? ((u) => new WebSocket(u));
     this._openTimeoutMs = openTimeoutMs;

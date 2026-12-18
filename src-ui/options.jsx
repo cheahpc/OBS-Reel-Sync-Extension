@@ -154,7 +154,7 @@ const SECTIONS = [
 
 // OBS connection fields live in the Connection tab panel (not generic sections).
 const OBS_FIELDS = [
-  ['obsUrl', 'WebSocket URL', 'text', 'ws://localhost:4455',
+  ['obsUrl', 'WebSocket URL', 'text', 'ws://127.0.0.1:4455',
     'Press Enter to save, or edit and press Connect OBS — it saves and tests.'],
   ['obsPassword', 'Password', 'password', '',
     'Must match OBS → Tools → WebSocket Server Settings exactly. Press Enter to save.'],
@@ -240,6 +240,12 @@ function Field({field, settings, drafts, setDrafts, save, onFocus, onBlur, locke
 // Raw WebSocket probe: distinguishes "nothing listening" (OBS closed, server
 // disabled, wrong port) from "listening but extension handshake failed".
 function probeWebSocket(url, timeoutMs = 2500) {
+  // Same normalization as ObsClient: localhost can resolve to IPv6 ::1
+  // first (OBS listens on IPv4), logging a spurious failed-attempt error.
+  try {
+    const u = new URL(url);
+    if (u.hostname === 'localhost') { u.hostname = '127.0.0.1'; url = u.href; }
+  } catch { /* keep raw url; WebSocket constructor reports it below */ }
   return new Promise((resolve) => {
     let done = false;
     let ws;
@@ -936,7 +942,7 @@ function Options() {
       setStep('url', {status: 'pass', detail: parsed.toString()});
     } else {
       setStep('url', {status: 'fail', detail: `“${eff('obsUrl')}” is not a ws:// or wss:// URL`});
-      guides.push('Fix the URL format — default is ws://localhost:4455 (OBS default port 4455).');
+      guides.push('Fix the URL format — default is ws://127.0.0.1:4455 (OBS default port 4455).');
     }
 
     // 2. Reachable?
@@ -949,7 +955,7 @@ function Options() {
         setStep('reachable', {status: 'pass', detail: 'OBS answered on this address'});
       } else {
         setStep('reachable', {status: 'fail', detail: probe.detail});
-        guides.push('Fastest fix: download the auto-fix script below, close OBS, run it (choose Y), restart OBS, then Connect OBS. Manual way: In OBS Studio: Tools → WebSocket Server Settings → tick “Enable WebSocket server”, port 4455 → OK. Then restart OBS if you just enabled it for the first time, and allow OBS through any firewall prompt. Also try changing the URL to ws://127.0.0.1:4455 — some systems answer on 127.0.0.1 but not localhost.');
+        guides.push('Fastest fix: download the auto-fix script below, close OBS, run it (choose Y), restart OBS, then Connect OBS. Manual way: In OBS Studio: Tools → WebSocket Server Settings → tick “Enable WebSocket server”, port 4455 → OK. Then restart OBS if you just enabled it for the first time, and allow OBS through any firewall prompt. Use ws://127.0.0.1:4455 rather than localhost — localhost can resolve to IPv6 ::1 first, which OBS does not listen on.');
       }
     }
 
