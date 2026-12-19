@@ -12,11 +12,21 @@ import {Divider} from '@astryxdesign/core/Divider';
 import {getSettings, setSettings} from '../settings.js';
 import {
   SETTINGS_STORE, HAS_CHROME, send, currentHost, currentTabId,
-  openOptionsPage, openTestPage,
+  openOptionsPage,
 } from './ext.js';
 import ThemeProvider from './ThemeProvider.jsx';
 
 const LOGO_SRC = HAS_CHROME ? chrome.runtime.getURL('icons/logo.png') : null;
+
+// One status item per row: label left, status badge right.
+function StatusRow({label, children}) {
+  return (
+    <HStack gap={2} vAlign="center" hAlign="between">
+      <Text type="supporting">{label}</Text>
+      {children}
+    </HStack>
+  );
+}
 
 function Popup() {
   const [settings, setSettingsState] = useState(null);
@@ -24,7 +34,6 @@ function Popup() {
   const [host, setHost] = useState('');
   const [tabId, setTabId] = useState(null);
   const [playingTabs, setPlayingTabs] = useState({});
-  const [muted, setMuted] = useState(false);
   const [testResult, setTestResult] = useState('');
   const [oneOnlyFired, setOneOnlyFired] = useState(false);
   const [adopted, setAdopted] = useState(false);
@@ -48,11 +57,6 @@ function Popup() {
     setPlayingTabs(tabs && typeof tabs === 'object' && !Array.isArray(tabs) ? tabs : {});
     setHost(nextHost);
     setTabId(nextTabId ?? null);
-    setMuted(
-      (nextSettings.siteBlocklist ?? []).some(
-        (b) => nextHost === b || nextHost.endsWith(`.${b}`),
-      ),
-    );
   }, []);
 
   useEffect(() => {
@@ -66,8 +70,8 @@ function Popup() {
   const connected = !!status?.connected;
   const recording = !!status?.recording;
   const dryRun = settings.dryRun === true;
-  // settings.enabled defaults true until DEFAULTS gains it (parallel rebrand).
   const enabled = settings.enabled !== false;
+  const recordingArmed = settings.recordingArmed !== false;
   // Offline locks every action except Test connection + Settings (the way
   // back in). Dry-run never connects, so it stays unlocked as a rehearsal.
   const offline = !connected && !dryRun;
@@ -104,18 +108,13 @@ function Popup() {
     await refresh();
   }
 
-  async function toggleMute() {
-    if (!host) return;
-    const list = settings.siteBlocklist ?? [];
-    await setSettings(
-      {siteBlocklist: muted ? list.filter((b) => b !== host) : [...list, host]},
-      SETTINGS_STORE,
-    );
+  async function toggleEnabled(nextEnabled) {
+    await setSettings({enabled: nextEnabled}, SETTINGS_STORE);
     await refresh();
   }
 
-  async function toggleEnabled(nextEnabled) {
-    await setSettings({enabled: nextEnabled}, SETTINGS_STORE);
+  async function toggleRecordingArmed() {
+    await setSettings({recordingArmed: !recordingArmed}, SETTINGS_STORE);
     await refresh();
   }
 
@@ -125,7 +124,6 @@ function Popup() {
         <HStack gap={2} vAlign="center">
           {LOGO_SRC && <img src={LOGO_SRC} alt="" width={28} height={28} />}
           <Text type="label" as="h1">OBS Reel Sync</Text>
-          {dryRun && <Badge variant="warning" label="Dry-run — OBS untouched" />}
         </HStack>
         <IconButton
           label="Settings"
@@ -141,8 +139,8 @@ function Popup() {
               <path d="M2 12h2" />
               <path d="m20.66 17-1.73-1" />
               <path d="m20.66 7-1.73 1" />
-              <path d="m3.34 17 1.73-1" />
               <path d="m3.34 7 1.73 1" />
+              <path d="m3.34 17 1.73-1" />
               <circle cx="12" cy="12" r="2" />
               <circle cx="12" cy="12" r="8" />
             </svg>
@@ -166,22 +164,64 @@ function Popup() {
         )}
       </VStack>
 
-      <HStack gap={2} wrap="wrap">
-        <Badge
-          variant={connected ? 'success' : 'error'}
-          label={connected ? 'OBS connected' : 'OBS offline'}
-        />
-        <Badge
-          variant={recording ? 'info' : 'neutral'}
-          label={recording ? 'Recording' : 'Not recording'}
-        />
-        <Badge
-          variant={!enabled || offline ? 'neutral' : adopted ? 'info' : sessionArmed ? 'success' : 'neutral'}
-          label={!enabled ? 'Automation disabled' : offline ? 'Automation paused — OBS offline' : adopted ? 'Hooked to OBS recording' : sessionArmed ? 'Session armed' : 'Ready — play to start recording'}
-        />
-      </HStack>
+      <VStack gap={1}>
+        <Text type="label">Backend</Text>
+        <StatusRow label="OBS connection">
+          <Badge
+            variant={connected ? 'success' : 'error'}
+            label={connected ? 'Connected' : 'Offline'}
+          />
+        </StatusRow>
+        <StatusRow label="Recording">
+          <Badge
+            variant={recording ? 'info' : 'neutral'}
+            label={recording ? 'Recording' : 'Not recording'}
+          />
+        </StatusRow>
+        {dryRun && (
+          <StatusRow label="Mode">
+            <Badge variant="warning" label="Dry-run — OBS untouched" />
+          </StatusRow>
+        )}
+      </VStack>
 
       <VStack gap={1}>
+        <Text type="label">Readiness</Text>
+        <StatusRow label="Page hook">
+          <Badge
+            variant={playingVideos.length > 0 ? 'success' : 'neutral'}
+            label={playingVideos.length > 0 ? 'Video playing' : 'No video'}
+          />
+        </StatusRow>
+        <StatusRow label="Session">
+          {adopted ? (
+            <Badge variant="info" label="Hooked to OBS" />
+          ) : sessionArmed ? (
+            <Badge variant="success" label="Armed" />
+          ) : (
+            <Badge variant="neutral" label="Idle" />
+          )}
+        </StatusRow>
+        <StatusRow label="Automation">
+          {!enabled ? (
+            <Badge variant="neutral" label="Disabled" />
+          ) : offline ? (
+            <Badge variant="warning" label="Paused — OBS offline" />
+          ) : (
+            <Badge variant="success" label="Enabled" />
+          )}
+        </StatusRow>
+        <StatusRow label="Recording arm">
+          {recordingArmed ? (
+            <Badge variant="success" label="Armed" />
+          ) : (
+            <Badge variant="warning" label="Disarmed" />
+          )}
+        </StatusRow>
+      </VStack>
+
+      <VStack gap={1}>
+        <Text type="label">Actions</Text>
         <HStack gap={2} wrap="wrap">
           <Button label="Test connection" size="sm" clickAction={testConnection} />
           <Button
@@ -192,6 +232,12 @@ function Popup() {
             onClick={stopRecording}
           />
           <Button label="Refresh page scan" size="sm" isDisabled={locked} onClick={rescanPage} />
+          <Button
+            label="Reset one-video gate"
+            size="sm"
+            isDisabled={!oneOnlyFired || locked}
+            onClick={async () => { await send('OBS-AUTO-REARM'); await refresh(); }}
+          />
         </HStack>
         <div role="status" aria-live="polite">
           {testResult && <Text type="supporting">{testResult}</Text>}
@@ -209,30 +255,18 @@ function Popup() {
         ) : (
           <Text type="supporting" size="xsm">No playing video detected on this page.</Text>
         )}
+        {host && (
+          <Text type="supporting" size="xsm">Automation watches {host}</Text>
+        )}
         <HStack gap={2} wrap="wrap">
           <Button
-            label={muted ? 'Unmute this site' : 'Mute this site'}
+            label={recordingArmed ? 'Disarm recording' : 'Arm recording'}
             size="sm"
-            isDisabled={!host || locked}
-            onClick={toggleMute}
+            variant={recordingArmed ? 'destructive' : 'primary'}
+            onClick={toggleRecordingArmed}
           />
         </HStack>
-        {host && (
-          <Text type="supporting" size="xsm">
-            {muted ? `${host} is muted` : `Automation watches ${host}`}
-          </Text>
-        )}
       </VStack>
-
-      <HStack gap={2} wrap="wrap">
-        <Button
-          label="Reset one-video gate"
-          size="sm"
-          isDisabled={!oneOnlyFired || locked}
-          onClick={async () => { await send('OBS-AUTO-REARM'); await refresh(); }}
-        />
-        <Button label="Test page" size="sm" isDisabled={locked} onClick={openTestPage} />
-      </HStack>
 
       {offline && enabled && (
         <Text type="supporting" size="xsm">

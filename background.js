@@ -5,7 +5,7 @@ import { getSettings } from './settings.js';
 import { decide, reduce, initialState, keysForTab } from './rules.js';
 import { ObsClient } from './obs-client.js';
 
-const ALARM_NAMES = ['PAUSE', 'GAP', 'PROMPT_TIMEOUT', 'AD_PAUSE', 'MAXFILE', 'POLL', 'END_CUTOFF'];
+const ALARM_NAMES = ['PAUSE', 'GAP', 'PROMPT_TIMEOUT', 'AD_PAUSE', 'MAXFILE', 'POLL', 'END_CUTOFF', 'START_DELAY', 'PLAYBACK_RELEASE'];
 const SYNTHETIC = {
   PAUSE: { kind: 'PAUSE_TIMEOUT' },
   GAP: { kind: 'GAP_TIMEOUT' },
@@ -13,16 +13,22 @@ const SYNTHETIC = {
   AD_PAUSE: { kind: 'AD_PAUSE_DUE' },
   MAXFILE: { kind: 'MAXFILE_DUE' },
   END_CUTOFF: { kind: 'END_CUTOFF_DUE' },
+  START_DELAY: { kind: 'START_DUE' },
+  PLAYBACK_RELEASE: { kind: 'RELEASE_DUE' },
 };
 
 function toRuleEvent(msg, tabId) {
   switch (msg.event) {
-    case 'PLAY': return { kind: 'PLAY', tabId, videoId: msg.videoId };
+    case 'PLAY': return {
+      kind: 'PLAY', tabId, videoId: msg.videoId,
+      durationSec: msg.duration, fullscreen: !!msg.fullscreen, held: !!msg.held,
+    };
     case 'PAUSE': return { kind: 'PAUSE', tabId, videoId: msg.videoId, abandoned: !!msg.abandoned };
     case 'ENDED': return { kind: 'ENDED', tabId, videoId: msg.videoId };
     case 'AD_START': return { kind: 'AD_START' };
     case 'AD_END': return { kind: 'AD_END' };
     case 'AD_TICK': return { kind: 'AD_TICK', remainingSec: msg.remainingSec ?? null };
+    case 'HOLD_CANCEL': return { kind: 'HOLD_CANCEL', tabId, videoId: msg.videoId };
     default: return null;
   }
 }
@@ -41,6 +47,7 @@ export function createController(deps) {
     _notifiedDown: false,
     _promptId: null,
     _promptTarget: null, // {tabId, frameId, videoId} of the in-page prompt, for hide/answer routing
+    _holdTarget: null, // {tabId, frameId, videoId} held paused until PLAYBACK_RELEASE
     _splitAd: false, // true when OBS lacks pause and ads fall back to stop/start
 
     _settings() {
@@ -195,10 +202,18 @@ export function createController(deps) {
     },
 
     _scheduleMaxFile(s) {
-      // File splitting is TIMER-scope only; other scopes stop at ends.
-      if (s.endScope === 'TIMER' && (s.maxFileMinutes ?? 0) > 0) {
-        deps.alarms.set('MAXFILE', s.maxFileMinutes * 60_000);
+      // Timed segments are TIMER-scope only; other scopes stop at ends.
+      // One MAXFILE alarm covers both clocks: next segment cut, or the
+      // total-time stop — whichever comes first.
+      if (s.endScope !== 'TIMER') return;
+      const segMs = Math.max(0, Number(s.segmentMinutes) || 0) * 60_000;
+      const totalMin = Math.max(0, Number(s.timedTotalMinutes) || 0);
+      let totalMs = Infinity;
+      if (totalMin > 0 && this.state.sessionStartMs) {
+        totalMs = totalMin * 60_000 - (now() - this.state.sessionStartMs);
       }
+      const delay = Math.min(segMs || Infinity, totalMs);
+      if (Number.isFinite(delay) && delay > 0) deps.alarms.set('MAXFILE', delay);
     },
 
     async handleMessage(msg, sender = {}) {
@@ -213,6 +228,8 @@ export function createController(deps) {
           phase: this.state.phase, owned: this.state.owned,
           adopted: this.state.adopted === true, sessionArmed: this.state.sessionArmed === true,
           foreign: this.state.foreign, oneOnlyFired: this.state.oneOnlyFired === true,
+          recordingArmed: s.recordingArmed !== false,
+          pendingStart: this.state.pendingStart ?? null,
           playingTabs: this.state.playingTabs,
           status: this.lastStatus, dryLog: this.dryLog.slice(-20),
         };
@@ -243,7 +260,7 @@ export function createController(deps) {
       const event = toRuleEvent(msg, tabId);
       if (!event) return undefined;
       event.frameId = sender.frameId;
-      if (event.kind === 'PLAY') event.recordingNow = await this._currentRecording(s);
+      if (event.kind === 'PLAY' && s.recordingArmed !== false) event.recordingNow = await this._currentRecording(s);
       // Hook onto a manually-started OBS recording before deciding: pause/
       // end rules then apply exactly as if we had started it.
       if (event.kind === 'PLAY' && event.recordingNow && !this.state.owned && !this.state.adopted) {
@@ -261,18 +278,35 @@ export function createController(deps) {
         await this._poll();
         return;
       }
+      if (name === 'PLAYBACK_RELEASE') {
+        // Held video's recording has rolled long enough: play it now.
+        const t = this._holdTarget;
+        this._holdTarget = null;
+        if (t && deps.sendTab) {
+          deps.sendTab(t.tabId, t.frameId, { type: 'OBS-AUTO-CMD', action: 'PLAY_VIDEO', videoId: t.videoId });
+        }
+        return;
+      }
       const s = await this._settings();
       if (name === 'MAXFILE') {
         // Duplicate delivery guard: timers now fire via both setTimeout and
         // the chrome.alarms backstop. A consumed MAXFILE's backstop can land
         // after RESTART rescheduled a fresh MAXFILE for the new recording,
         // and decide() (RECORDING && owned) would RESTART again. Only honour
-        // MAXFILE when the current recording is actually due its split.
-        const dueMs = (s.maxFileMinutes ?? 0) * 60_000;
-        if (dueMs > 0 && now() - (this.state.recordStartMs || 0) < dueMs - 1000) return;
+        // MAXFILE when a clock (segment or total) is actually due.
+        const segMs = Math.max(0, Number(s.segmentMinutes) || 0) * 60_000;
+        const segDue = segMs > 0 && now() - (this.state.recordStartMs || 0) >= segMs - 1000;
+        const totalMin = Math.max(0, Number(s.timedTotalMinutes) || 0);
+        const totalDue = totalMin > 0 && this.state.sessionStartMs
+          && now() - this.state.sessionStartMs >= totalMin * 60_000 - 1000;
+        if (!segDue && !totalDue) return;
       }
-      const decision = decide(this.state, SYNTHETIC[name], s, now());
-      await this._execute(decision, SYNTHETIC[name], s);
+      let event = { ...SYNTHETIC[name] };
+      if (name === 'START_DELAY' && this.state.pendingStart) {
+        event = { ...event, ...this.state.pendingStart };
+      }
+      const decision = decide(this.state, event, s, now());
+      await this._execute(decision, event, s);
     },
 
     async handleNotificationButton(notificationId, buttonIndex) {
@@ -327,8 +361,25 @@ export function createController(deps) {
         const target = this._promptTarget;
         this._closePrompt();
         if (target) this._hideOverlay(target);
-      } else if (event.kind === 'ENDED') {
+      } else if (event.kind === 'HOLD_CANCEL') {
+        // User aborted mid-delay: no release will play the video, no
+        // delayed start will fire (decide() STOPs any live recording).
+        const p = this.state.pendingStart;
+        const matches = !p
+          || (String(event.tabId ?? '') === String(p.tabId ?? '')
+            && String(event.videoId ?? '') === String(p.videoId ?? ''));
+        if (matches) {
+          this._clearTimers(['PLAYBACK_RELEASE', 'START_DELAY']);
+          this._holdTarget = null;
+        }
+      } else if (event.kind === 'PAUSE' || event.kind === 'ENDED') {
         this._clearTimers(['PAUSE']);
+        // A pause/end cancels a delayed start counting down for that video.
+        const p = this.state.pendingStart;
+        const matches = !p
+          || (String(event.tabId ?? '') === String(p.tabId ?? '')
+            && (event.abandoned || String(event.videoId ?? '') === String(p.videoId ?? '')));
+        if (matches) this._clearTimers(['START_DELAY']);
       } else if (event.kind === 'AD_END') {
         this._clearTimers(['AD_PAUSE']);
       }
@@ -361,6 +412,14 @@ export function createController(deps) {
                 deps.notify.show({ title: 'OBS Reel Sync: start failed', message: String(e?.message ?? e), buttons: [] });
               }
             }
+          }
+          // Playback hold: recording has started, the video stays paused
+          // until the release alarm plays it. Scheduled even on start
+          // failure — a held video must never be stranded paused.
+          if (decision.holdMs > 0) {
+            this._holdTarget = { tabId: event.tabId ?? null, frameId: event.frameId ?? null, videoId: event.videoId ?? null };
+            deps.alarms.set('PLAYBACK_RELEASE', decision.holdMs);
+            if (dry) this._log({ event: event.kind, decision: `WOULD-HOLD playback ${decision.holdMs}ms` });
           }
           break;
         }
@@ -438,7 +497,7 @@ export function createController(deps) {
         case 'SCHEDULE': {
           this.state = reduce(this.state, decision, event, now(), s);
           deps.alarms.set(decision.timer, decision.delayMs);
-          if (!dry) {
+          if (!dry && ['PAUSE', 'END_CUTOFF', 'AD_PAUSE'].includes(decision.timer)) {
             this._showOverlay(event, decision.timer === 'AD_PAUSE' ? 'pause' : 'stop', decision.delayMs / 1000, decision.timer);
           }
           if (dry) this._log({ event: event.kind, decision: `WOULD-WAIT ${decision.timer} ${decision.delayMs}ms` });
@@ -468,6 +527,12 @@ export function createController(deps) {
           if (dry && event.kind === 'PLAY') {
             this._log({ event: event.kind, decision: 'WOULD-WAIT (start OBS recording to arm)' });
           }
+          // A held play that started no recording (On Start gate rejected
+          // it, disarmed, already recording): release the video at once —
+          // the watcher only holds plays it flagged held.
+          if (event.kind === 'PLAY' && event.held && deps.sendTab && event.tabId != null) {
+            deps.sendTab(event.tabId, event.frameId, { type: 'OBS-AUTO-CMD', action: 'PLAY_VIDEO', videoId: event.videoId });
+          }
           break;
         }
       }
@@ -475,7 +540,8 @@ export function createController(deps) {
     },
 
     async _doStop(s, decision) {
-      this._clearTimers(['PAUSE', 'GAP', 'PROMPT_TIMEOUT', 'AD_PAUSE', 'MAXFILE', 'END_CUTOFF']);
+      this._clearTimers(['PAUSE', 'GAP', 'PROMPT_TIMEOUT', 'AD_PAUSE', 'MAXFILE', 'END_CUTOFF', 'START_DELAY', 'PLAYBACK_RELEASE']);
+      this._holdTarget = null;
       this._closePrompt();
       this.state = { ...this.state, startExpect: false, pausedByUs: false };
       const client = this._client;

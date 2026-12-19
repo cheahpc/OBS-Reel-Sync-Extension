@@ -5,10 +5,12 @@ import { createController } from '../background.js';
 const DEFAULTS = {
   enabled: true,
   pauseMode: 'WAIT_X', pauseGraceSec: 30,
-  endScope: 'TIMER', gapWindowSec: 60, maxFileMinutes: 0,
+  endScope: 'TIMER', gapWindowSec: 60, segmentMinutes: 0,
   oneOnlyLoops: 0, oneOnlyBufferSec: 0, oneOnlyRearmMin: 5,
   adsMode: 'PAUSE_WITH_BUFFER', adPauseDelaySec: 2, resumeEarlySec: 2,
-  promptTimeoutSec: 60, triggerStrictness: 'STRICT', obsUrl: 'ws://localhost:4455',
+  promptTimeoutSec: 60, timedTotalMinutes: 0,
+  startDelaySec: 0, playbackHoldSec: 0, startScope: 'ANY', minDurationSec: 30, recordingArmed: true,
+  obsUrl: 'ws://localhost:4455',
 };
 
 function fakes(settingsOverrides = {}, statusSeed = { connected: true, recording: false, paused: false }) {
@@ -226,7 +228,7 @@ test('ONE_ONLY loops allowed, final end schedules END_CUTOFF which stops while p
 });
 
 test('MAXFILE split timer only scheduled in TIMER scope, on a within-session START', async () => {
-  const split = fakes({ endScope: 'SPLIT_EACH', maxFileMinutes: 10, pauseMode: 'STOP_NOW' });
+  const split = fakes({ endScope: 'SPLIT_EACH', segmentMinutes: 10, pauseMode: 'STOP_NOW' });
   await split.arm();
   await split.ctl.handleMessage({ type: 'OBS-AUTO', event: 'PLAY', videoId: 'v1' }, { tabId: 7 });
   await split.ctl.handleMessage({ type: 'OBS-AUTO', event: 'PAUSE', videoId: 'v1' }, { tabId: 7 });
@@ -234,7 +236,7 @@ test('MAXFILE split timer only scheduled in TIMER scope, on a within-session STA
   assert.ok(split.client.calls.includes('StartRecord')); // within-session restart happened
   assert.ok(!split.alarms.setCalls.some(([n]) => n === 'MAXFILE'));
 
-  const timer = fakes({ endScope: 'TIMER', maxFileMinutes: 10, pauseMode: 'STOP_NOW' });
+  const timer = fakes({ endScope: 'TIMER', segmentMinutes: 10, pauseMode: 'STOP_NOW' });
   await timer.arm();
   await timer.ctl.handleMessage({ type: 'OBS-AUTO', event: 'PLAY', videoId: 'v1' }, { tabId: 7 });
   await timer.ctl.handleMessage({ type: 'OBS-AUTO', event: 'PAUSE', videoId: 'v1' }, { tabId: 7 });
@@ -570,7 +572,7 @@ test('duplicate alarm delivery: second fire is a no-op (END_CUTOFF, PAUSE, AD_PA
   // MAXFILE: RESTART restores RECORDING+owned, so decide() alone would
   // restart twice; the age guard in handleAlarm must block the duplicate.
   let t = 1_000_000;
-  const settings = { ...DEFAULTS, endScope: 'TIMER', maxFileMinutes: 10, pauseMode: 'STOP_NOW' };
+  const settings = { ...DEFAULTS, endScope: 'TIMER', segmentMinutes: 10, pauseMode: 'STOP_NOW' };
   const client = {
     calls: [],
     status: { connected: true, recording: true, paused: false },
@@ -664,4 +666,85 @@ test('STATUS includes playingTabs', async () => {
   const res = await fx.ctl.handleMessage({ type: 'OBS-AUTO-STATUS' });
   assert.deepEqual(res.playingTabs, fx.ctl.state.playingTabs);
   assert.ok(Object.keys(res.playingTabs).length > 0);
+});
+
+test('On Start hold: recording starts now, PLAY_VIDEO released when PLAYBACK_RELEASE fires', async () => {
+  const fx = fakes({ playbackHoldSec: 3 });
+  await fx.ctl.handleMessage({ type: 'OBS-AUTO', event: 'PLAY', videoId: 'v1', duration: 120, held: true }, { tabId: 7, frameId: 2 });
+  assert.ok(fx.client.calls.includes('StartRecord'));
+  assert.ok(fx.alarms.setCalls.some(([n, d]) => n === 'PLAYBACK_RELEASE' && d === 3000));
+  assert.ok(!fx.tabMsgs.some((m) => m.msg.action === 'PLAY_VIDEO'));
+  await fx.ctl.handleAlarm('PLAYBACK_RELEASE');
+  assert.ok(fx.tabMsgs.some((m) => m.tabId === '7' && m.frameId === 2 && m.msg.type === 'OBS-AUTO-CMD' && m.msg.action === 'PLAY_VIDEO' && m.msg.videoId === 'v1'));
+});
+
+test('On Start hold: gate-rejected held play is released immediately, never stranded', async () => {
+  const fx = fakes({ minDurationSec: 30 });
+  await fx.ctl.handleMessage({ type: 'OBS-AUTO', event: 'PLAY', videoId: 'v1', duration: 5, held: true }, { tabId: 7 });
+  assert.ok(!fx.client.calls.includes('StartRecord'));
+  assert.ok(fx.tabMsgs.some((m) => m.msg.action === 'PLAY_VIDEO' && m.msg.videoId === 'v1'));
+  assert.ok(!fx.alarms.setCalls.some(([n]) => n === 'PLAYBACK_RELEASE'));
+});
+
+test('On Start delay: START_DELAY alarm, START_DUE starts recording; PAUSE cancels', async () => {
+  const fx = fakes({ startDelaySec: 5 });
+  await fx.ctl.handleMessage({ type: 'OBS-AUTO', event: 'PLAY', videoId: 'v1', duration: 120 }, { tabId: 7 });
+  assert.ok(!fx.client.calls.includes('StartRecord'));
+  assert.ok(fx.alarms.setCalls.some(([n, d]) => n === 'START_DELAY' && d === 5000));
+  assert.ok(fx.ctl.state.pendingStart);
+  assert.ok(!fx.tabMsgs.some((m) => m.msg.type === 'OBS-AUTO-OVERLAY' && m.msg.action === 'show')); // no stop countdown for a delayed start
+  await fx.ctl.handleAlarm('START_DELAY');
+  assert.ok(fx.client.calls.includes('StartRecord'));
+
+  const fx2 = fakes({ startDelaySec: 5 });
+  await fx2.ctl.handleMessage({ type: 'OBS-AUTO', event: 'PLAY', videoId: 'v1', duration: 120 }, { tabId: 7 });
+  await fx2.ctl.handleMessage({ type: 'OBS-AUTO', event: 'PAUSE', videoId: 'v1' }, { tabId: 7 });
+  assert.ok(fx2.alarms.cleared.includes('START_DELAY'));
+  await fx2.ctl.handleAlarm('START_DELAY');
+  assert.ok(!fx2.client.calls.includes('StartRecord'));
+});
+
+test('On Start fullscreen-only: plain play starts nothing, fullscreen play starts', async () => {
+  const fx = fakes({ startScope: 'FULLSCREEN_ONLY' });
+  await fx.ctl.handleMessage({ type: 'OBS-AUTO', event: 'PLAY', videoId: 'v1', duration: 120, fullscreen: false }, { tabId: 7 });
+  assert.ok(!fx.client.calls.includes('StartRecord'));
+  await fx.ctl.handleMessage({ type: 'OBS-AUTO', event: 'PLAY', videoId: 'v1', duration: 120, fullscreen: true }, { tabId: 7 });
+  assert.ok(fx.client.calls.includes('StartRecord'));
+});
+
+test('disarmed: PLAY starts nothing and creates no client; STATUS reports recordingArmed', async () => {
+  const fx = fakes({ recordingArmed: false });
+  await fx.ctl.handleMessage({ type: 'OBS-AUTO', event: 'PLAY', videoId: 'v1', duration: 120 }, { tabId: 7 });
+  assert.ok(!fx.client.calls.includes('StartRecord'));
+  assert.equal(fx.created(), 0);
+  const res = await fx.ctl.handleMessage({ type: 'OBS-AUTO-STATUS' });
+  assert.equal(res.recordingArmed, false);
+});
+
+test('timed segments: MAXFILE before total restarts a segment, at total stops', async () => {
+  const fx = fakes({ segmentMinutes: 10, timedTotalMinutes: 25 });
+  await fx.ctl.handleMessage({ type: 'OBS-AUTO', event: 'PLAY', videoId: 'v1', duration: 120 }, { tabId: 7 });
+  assert.ok(fx.client.calls.includes('StartRecord'));
+  // Session started at fake now (1_000_000); segment due in 10 min -> restart.
+  fx.ctl.state = { ...fx.ctl.state, recordStartMs: 1_000_000 - 600_000 };
+  await fx.ctl.handleAlarm('MAXFILE');
+  assert.ok(fx.client.calls.includes('StopRecord'));
+  assert.equal(fx.ctl.state.phase, 'RECORDING'); // restarted into a new segment
+  // Total reached since sessionStartMs -> stop for good.
+  fx.ctl.state = { ...fx.ctl.state, sessionStartMs: 1_000_000 - 25 * 60_000, recordStartMs: 1_000_000 - 600_000 };
+  await fx.ctl.handleAlarm('MAXFILE');
+  assert.equal(fx.ctl.state.phase, 'IDLE');
+});
+
+test('mid-hold user abort: HOLD_CANCEL stops recording now, cancels release, video never auto-plays', async () => {
+  const fx = fakes({ playbackHoldSec: 10, pauseMode: 'WAIT_X', pauseGraceSec: 30 });
+  await fx.ctl.handleMessage({ type: 'OBS-AUTO', event: 'PLAY', videoId: 'v1', duration: 120, held: true }, { tabId: 7 });
+  assert.ok(fx.client.calls.includes('StartRecord'));
+  assert.ok(fx.alarms.setCalls.some(([n]) => n === 'PLAYBACK_RELEASE'));
+  await fx.ctl.handleMessage({ type: 'OBS-AUTO', event: 'HOLD_CANCEL', videoId: 'v1' }, { tabId: 7 });
+  assert.ok(fx.client.calls.includes('StopRecord')); // immediate, no 30s WAIT_X grace
+  assert.ok(fx.alarms.cleared.includes('PLAYBACK_RELEASE'));
+  assert.equal(fx.ctl.state.phase, 'IDLE');
+  await fx.ctl.handleAlarm('PLAYBACK_RELEASE'); // stale fire: hold target gone
+  assert.ok(!fx.tabMsgs.some((m) => m.msg.action === 'PLAY_VIDEO'));
 });

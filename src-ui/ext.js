@@ -62,9 +62,3 @@ export async function currentTabId() {
 export function openOptionsPage() {
   if (HAS_CHROME) chrome.runtime.openOptionsPage();
 }
-
-export function openTestPage() {
-  if (HAS_CHROME) {
-    chrome.tabs.create({url: chrome.runtime.getURL('test-page.html')});
-  }
-}

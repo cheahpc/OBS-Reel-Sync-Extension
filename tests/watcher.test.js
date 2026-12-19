@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 await import('../content-watcher.js');
-const { classifyVideo, parseAdRemaining, gateEvent, endReached, effDuration, loopWrapped, isStallPause, promptAnswerMsg } = globalThis.ObsAutoWatcher;
+const { classifyVideo, parseAdRemaining, gateEvent, endReached, effDuration, loopWrapped, isStallPause, promptAnswerMsg, holdCancelMsg } = globalThis.ObsAutoWatcher;
 
 test('gate: PLAY only when recordable; PAUSE/ENDED dropped for never-recordable elements', () => {
   assert.equal(gateEvent('PLAY', false, 'recordable'), true);
@@ -13,7 +13,7 @@ test('gate: PLAY only when recordable; PAUSE/ENDED dropped for never-recordable 
   assert.equal(gateEvent('ENDED', true, 'recordable'), true);
 });
 
-const STRICT = { triggerStrictness: 'STRICT', minClipSec: 30 };
+const STRICT = { minDurationSec: 30 };
 
 test('preview storm never triggers', () => {
   assert.equal(
@@ -26,7 +26,7 @@ test('preview storm never triggers', () => {
   );
 });
 
-test('tiny players and short clips are ignored under STRICT', () => {
+test('tiny players and short clips are ignored by the minimum-length rule', () => {
   assert.equal(
     classifyVideo({ muted: false, width: 120, duration: 240 }, STRICT),
     'ignored:tiny',
@@ -101,13 +101,23 @@ test('prompt answer messages: keep/stop only, anything else null', () => {
   assert.equal(promptAnswerMsg(null), null);
 });
 
-test('real videos are recordable, loose mode records everything', () => {
+test('hold cancel messages: HOLD_CANCEL per video, empty id is null', () => {
+  assert.deepEqual(holdCancelMsg('v3'), { type: 'OBS-AUTO', event: 'HOLD_CANCEL', videoId: 'v3' });
+  assert.equal(holdCancelMsg(''), null);
+  assert.equal(holdCancelMsg(undefined), null);
+});
+
+test('real videos are recordable; muted-autoplay previews stay ignored at any length', () => {
   assert.equal(
     classifyVideo({ muted: false, width: 640, duration: 240 }, STRICT),
     'recordable',
   );
   assert.equal(
-    classifyVideo({ muted: true, autoplay: true, width: 160, duration: 8 }, { triggerStrictness: 'LOOSE', minClipSec: 30 }),
+    classifyVideo({ muted: true, autoplay: true, width: 640, duration: 240 }, { minDurationSec: 30 }),
+    'ignored:muted-autoplay',
+  );
+  assert.equal(
+    classifyVideo({ muted: false, width: 640, duration: 12 }, { minDurationSec: 0 }),
     'recordable',
   );
 });

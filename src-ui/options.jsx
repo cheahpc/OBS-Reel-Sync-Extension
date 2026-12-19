@@ -21,13 +21,13 @@ import ThemeProvider, {useTheme} from './ThemeProvider.jsx';
 
 const sel = (pairs) => pairs.map(([value, label]) => ({value, label}));
 
-// Version + logo from the extension manifest (preview falls back to 0.2.0 / no logo).
+// Version + logo from the extension manifest (preview falls back to 0.3.0 / no logo).
 function extVersion() {
-  if (!HAS_CHROME) return '0.2.0';
+  if (!HAS_CHROME) return '0.3.0';
   try {
-    return chrome.runtime.getManifest?.()?.version || '0.2.0';
+    return chrome.runtime.getManifest?.()?.version || '0.3.0';
   } catch {
-    return '0.2.0';
+    return '0.3.0';
   }
 }
 const VERSION = extVersion();
@@ -46,6 +46,36 @@ const SECTIONS = [
     fields: [],
   },
   {
+    title: 'On Start',
+    pairs: [['startDelaySec', 'playbackHoldSec']],
+    desc: 'What happens when playback starts — gates, delayed recording, and holding the video until recording is rolling.',
+    fields: [
+      ['startScope', 'Recording behavior', 'select', sel([
+        ['ANY', 'No restriction — start on any play'],
+        ['FULLSCREEN_ONLY', 'Only when fullscreen'],
+      ]),
+        'When a play may start recording',
+        undefined,
+        'Fullscreen only: recording starts only when playback starts while already fullscreen. Going fullscreen mid-play does not start it — pause and play again in fullscreen.',
+      ],
+      ['minDurationSec', 'Minimum video length', 'number', 'sec',
+        null,
+        undefined,
+        'Videos shorter than this never start a recording. Enter 120 for two minutes.',
+      ],
+      ['startDelaySec', 'Delay recording start', 'number', 'sec',
+        null,
+        undefined,
+        'Seconds after pressing play before recording starts. The video keeps playing meanwhile.',
+      ],
+      ['playbackHoldSec', 'Delay video playback', 'number', 'sec',
+        null,
+        undefined,
+        'The play is intercepted: the video stays paused while recording starts, then playback begins after this many seconds.',
+      ],
+    ],
+  },
+  {
     title: 'On Pause',
     pairs: [['pauseGraceSec', 'promptTimeoutSec']],
     desc: 'What happens when playback pauses before the video ends.',
@@ -61,12 +91,12 @@ const SECTIONS = [
         'Stop now: recording stops as soon as playback pauses. Wait, then stop: tolerate the Wait seconds, then stop if still paused (resuming in time keeps the same recording). Keep recording: roll straight through any pause. Ask me: prompt on pause, auto-keep after the Prompt delay if unanswered.',
       ],
       ['pauseGraceSec', 'Wait before stopping', 'number', 'sec',
-        'WAIT_X only',
+        undefined,
         (s) => s.pauseMode === 'WAIT_X' || 'Only applies when Behavior is “Wait, then stop”.',
         'Seconds of pause to tolerate before stopping (WAIT_X only).',
       ],
       ['promptTimeoutSec', 'Prompt auto-keep delay', 'number', 'sec',
-        'Ask-me only',
+        undefined,
         (s) => s.pauseMode === 'PROMPT' || 'Only applies when Behavior is “Ask me”.',
         'Seconds before an unanswered prompt auto-keeps recording (Ask me only).',
       ],
@@ -74,35 +104,40 @@ const SECTIONS = [
   },
   {
     title: 'On End',
-    pairs: [['oneOnlyLoops', 'oneOnlyBufferSec'], ['maxFileMinutes', 'oneOnlyRearmMin']],
-    desc: 'What happens when a video ends — cut off, cut and restart, or keep rolling.',
+    pairs: [['oneOnlyLoops', 'oneOnlyBufferSec'], ['segmentMinutes', 'timedTotalMinutes']],
+    desc: 'What happens when a video ends — cut off, cut and restart, or keep rolling on a timer.',
     fields: [
       ['endScope', 'Behavior at video end', 'select', [
         {value: 'ONE_ONLY', label: 'One video only (+ loops, then cut off)', description: 'Cut off after first video + loops, after buffer'},
         {value: 'SPLIT_EACH', label: 'Split at each video end', description: 'Cut at every video end, new file on next play'},
-        {value: 'TIMER', label: 'Continuous — split on timer', description: 'Keep recording across everything; split file on timer'},
+        {value: 'TIMER', label: 'Timed segments — ignore video ends', description: 'Ignore ends; new file every segment length, stop after total time'},
       ],
         'What video end does',
         undefined,
-        'One video only: cut off after the first video, its allowed loops, and the buffer. Split at each video end: cut at every end, new file on next play. Continuous — split on timer: keep recording across everything, split the file on the timer.',
+        'One video only: cut off after the first video, its allowed loops, and the buffer. Split at each video end: cut at every end, new file on next play. Timed segments: ignore video ends entirely, cut a new file every Segment length minutes since start, and stop after the total time if set.',
       ],
       ['oneOnlyLoops', 'Loops', 'number', 'x',
-        'ONE_ONLY only',
+        undefined,
         (s) => s.endScope === 'ONE_ONLY' || 'Only applies in “One video only” mode.',
         'Extra repeats after the first play ends, before the buffer countdown starts.',
       ],
       ['oneOnlyBufferSec', 'Buffer before cutoff', 'number', 'sec',
-        'ONE_ONLY only',
+        undefined,
         (s) => s.endScope === 'ONE_ONLY' || 'Only applies in “One video only” mode.',
         'Seconds after the last allowed loop before recording cuts off — imminent even if the video loops again or another video starts manually.',
       ],
-      ['maxFileMinutes', 'Split timer', 'number', 'min',
-        'TIMER only · 0 = off',
-        (s) => s.endScope === 'TIMER' || 'Only applies in “Continuous — split on timer” mode.',
-        'Continuous mode only: split into a new file every N minutes. 0 = no split. Only for continuous loop/playlist patterns.',
+      ['segmentMinutes', 'Segment length', 'number', 'min',
+        undefined,
+        (s) => s.endScope === 'TIMER' || 'Only applies in “Timed segments” mode.',
+        'Timed segments only: cut into a new file every N minutes since recording started. 0 = no segment split.',
+      ],
+      ['timedTotalMinutes', 'Total time limit', 'number', 'min',
+        undefined,
+        (s) => s.endScope === 'TIMER' || 'Only applies in “Timed segments” mode.',
+        'Timed segments only: stop recording for good after N total minutes since it started (no new segment after that). 0 = no total limit.',
       ],
       ['oneOnlyRearmMin', 'Re-arm after idle', 'number', 'min',
-        'ONE_ONLY only',
+        undefined,
         (s) => s.endScope === 'ONE_ONLY' || 'Only applies in “One video only” mode.',
         'One-video mode re-arms after this many idle minutes, a tab reload, or Test-page Reset.',
       ],
@@ -128,20 +163,6 @@ const SECTIONS = [
     ],
   },
   {
-    title: 'Trigger filter',
-    desc: 'Which plays count as a video worth recording.',
-    fields: [
-      ['triggerStrictness', 'Strictness', 'select', sel([
-        ['STRICT', 'Strict — ignore muted, tiny or short clips'],
-        ['LOOSE', 'Loose — record any play'],
-      ])],
-      ['minClipSec', 'Minimum clip length', 'number', 'sec',
-        null,
-        (s) => s.triggerStrictness === 'STRICT' || 'Only applies in Strict mode.',
-      ],
-    ],
-  },
-  {
     title: 'Sites',
     icon: 'eyeSlash',
     desc: 'The extension never watches these sites.',
@@ -162,8 +183,8 @@ const OBS_FIELDS = [
 
 const TABS = [
   {value: 'general', label: 'General', icon: 'info', sections: ['How it hooks', 'Test player']},
-  {value: 'playback', label: 'Playback', icon: 'clock', sections: ['On Pause', 'On End']},
-  {value: 'ads', label: 'Ads & Trigger', icon: 'funnel', sections: ['Ads', 'Trigger filter']},
+  {value: 'playback', label: 'Playback', icon: 'clock', sections: ['On Start', 'On Pause', 'On End']},
+  {value: 'ads', label: 'Ads', icon: 'funnel', sections: ['Ads']},
   {value: 'connection', label: 'Connection', icon: 'wrench', sections: ['Sites']},
 ];
 
@@ -190,6 +211,8 @@ function Field({field, settings, drafts, setDrafts, save, onFocus, onBlur, locke
         value={isBool ? String(settings[key]) : settings[key]}
         isDisabled={locked}
         disabledMessage={lockMessage}
+        onFocus={onFocus}
+        onBlur={onBlur}
         onChange={(value) => save(key, isBool ? value === 'true' : value)}
       />
     );
@@ -297,12 +320,15 @@ function SectionBlock({section, settings, drafts, setDrafts, save, onFieldFocus,
     />
   );
   return (
-    <VStack gap={2}>
-      <HStack gap={1} vAlign="center">
-        {section.icon && <Icon icon={section.icon} size="sm" />}
-        <Heading level={2}>{section.title}</Heading>
-      </HStack>
-      <Text type="supporting">{section.desc}</Text>
+    <VStack gap={2} style={{marginTop: 24}}>
+      <VStack gap={1}>
+        <HStack gap={1} vAlign="center">
+          {section.icon && <Icon icon={section.icon} size="sm" />}
+          <Heading level={2}>{section.title}</Heading>
+        </HStack>
+        <Text type="supporting">{section.desc}</Text>
+        <Divider />
+      </VStack>
       {header}
       {section.fields.map((field) => {
         const pairIdx = pairByKey.get(field[0]);
@@ -422,64 +448,192 @@ function AdTimelineMockup({pauseDelay, resumeEarly, mode, focusField}) {
   );
 }
 
+// Mockup of the On Start sequence: play click, optional fullscreen wait,
+// optional recording delay, optional playback hold, then record+play.
+// Segment widths are true proportions of the real seconds (mock play =
+// 20 units), so stepping Delay/Hold visibly grows/shrinks its segment;
+// focusing a field highlights its segment and dims the rest.
+function StartModeMockup({delaySec, holdSec, scope, minSec, focusField}) {
+  const delay = Math.max(0, Math.floor(Number(delaySec) || 0));
+  const hold = Math.max(0, Math.floor(Number(holdSec) || 0));
+  const minD = Math.max(0, Math.floor(Number(minSec) || 0));
+  const fsOnly = scope === 'FULLSCREEN_ONLY';
+  const waitU = fsOnly ? 6 : 0;
+  const playU = 20;
+  const total = waitU + delay + hold + playU;
+  const pct = (u) => (u / total) * 100;
+  const hatch = 'repeating-linear-gradient(45deg, var(--color-border) 0 1px, transparent 1px 7px)';
+  const segs = [];
+  if (waitU > 0) segs.push({id: 'startScope', w: pct(waitU), label: 'Fullscreen required at play', bg: 'var(--color-background-muted)', fg: 'var(--color-text-secondary)', bgImage: hatch});
+  if (delay > 0) segs.push({id: 'startDelaySec', w: pct(delay), label: hold > 0 ? `Held — recording in ${delay}s` : `Playing — recording in ${delay}s`, bg: 'var(--color-warning-muted)', fg: 'var(--color-text-warning)'});
+  if (hold > 0) segs.push({id: 'playbackHoldSec', w: pct(hold), label: `Recording — video held ${hold}s`, bg: 'var(--color-success)', fg: 'var(--color-on-success)'});
+  segs.push({id: 'play', w: pct(playU), label: 'Recording + playback', bg: 'var(--color-success-muted)', fg: 'var(--color-text-success)'});
+  const recStartPct = pct(waitU + delay);
+  const playStartPct = pct(waitU + delay + hold);
+  const markers = [];
+  if (delay > 0) markers.push({pct: recStartPct, label: 'Recording starts'});
+  if (fsOnly) markers.push({pct: pct(waitU), label: 'Play — in fullscreen'});
+  if (hold > 0) markers.push({pct: playStartPct, label: 'Playback starts'});
+  const bounds = [pct(waitU), recStartPct, playStartPct].filter((v, i, a) => v > 0 && v < 100 && a.indexOf(v) === i);
+  const sweepStops = bounds.map((b) => `${b}%{left:calc(${b}% - 3px);opacity:1}`).join('');
+  const caption = focusField === 'startDelaySec'
+    ? `Delay recording start ${delay}s — after play, recording waits ${delay}s before it starts. Raise it and the yellow segment grows.`
+    : focusField === 'playbackHoldSec'
+      ? `Delay video playback ${hold}s — the play is held paused while recording starts, then playback begins. Raise it and the green held segment grows.`
+      : focusField === 'startScope'
+        ? fsOnly
+          ? 'Only when fullscreen — playback must start while already fullscreen. Going fullscreen mid-play starts nothing; pause and play again in fullscreen.'
+          : 'No restriction — any play starts the sequence immediately.'
+        : focusField === 'minDurationSec'
+          ? `Minimum video length ${minD}s — shorter videos never start recording (a gate before the timeline, so no segment).`
+          : delay === 0 && hold === 0 && !fsOnly
+            ? 'Pressing play starts recording and playback together, right away.'
+            : 'Sequence from the play click: gates first, then the delays above, then recording + playback together.';
+  const segStyle = (s) => ({
+    width: `${s.w}%`,
+    backgroundColor: s.bg,
+    backgroundImage: s.bgImage || 'none',
+    color: s.fg,
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    fontSize: 11,
+    fontWeight: focusField === s.id ? 700 : 600,
+    whiteSpace: 'nowrap',
+    overflow: 'hidden',
+    opacity: focusField && focusField !== s.id ? 0.4 : 1,
+    boxShadow: focusField === s.id ? 'inset 0 0 0 2px var(--color-border-success)' : 'none',
+    transition: 'width .25s ease, opacity .15s ease',
+  });
+  return (
+    <div style={{pointerEvents: 'none'}}>
+      <style>{`
+        @keyframes smSweep {0%{left:0;opacity:1}${sweepStops}96%{left:calc(100% - 3px);opacity:1}100%{left:calc(100% - 3px);opacity:0}}
+        @media (prefers-reduced-motion: reduce) {.sm-anim{animation:none !important}}
+      `}</style>
+      <VStack gap={1}>
+        <Text type="label">On-start timeline preview</Text>
+        <div style={{position: 'relative', display: 'flex', height: 30, borderRadius: 8, overflow: 'hidden', border: '1px solid var(--color-border)'}}>
+          {segs.map((s) => (
+            <div key={s.id} style={segStyle(s)}>
+              {(s.w / 100) >= 0.07 ? s.label : ''}
+            </div>
+          ))}
+          <div className="sm-anim" style={{position: 'absolute', top: 0, bottom: 0, width: 3, zIndex: 2, background: 'var(--color-text-primary)', borderRadius: 2, animation: 'smSweep 6s linear infinite'}} />
+        </div>
+        {markers.length > 0 && (
+          <div style={{position: 'relative', height: 34}}>
+            {markers.map((mk) => (
+              <div key={mk.label} style={{position: 'absolute', left: `${mk.pct}%`, top: 0, transform: 'translateX(-50%)', textAlign: 'center'}}>
+                <div style={{width: 2, height: 8, margin: '0 auto', background: 'var(--color-success)'}} />
+                <Text type="supporting" size="xsm">{mk.label}</Text>
+              </div>
+            ))}
+          </div>
+        )}
+        <Text type="supporting">{caption}</Text>
+      </VStack>
+    </div>
+  );
+}
+
 // Mockup of the selected On End behaviour: playhead sweeps a looping
 // timeline, markers pulse as it reaches each cut/split. Pointer-transparent
 // and control-free by design — it illustrates, it never drives settings.
-function EndModeMockup({mode, loops, bufferSec, maxFileMinutes}) {
+function EndModeMockup({mode, loops, bufferSec, segmentMinutes, timedTotalMinutes, focusField}) {
   const m = mode === 'SPLIT_EACH' || mode === 'TIMER' ? mode : 'ONE_ONLY';
   const loopN = Math.max(0, Math.floor(Number(loops) || 0));
   const bufSec = Math.max(0, Math.floor(Number(bufferSec) || 0));
-  const splitMin = Math.max(0, Math.floor(Number(maxFileMinutes) || 0));
+  const splitMin = Math.max(0, Math.floor(Number(segmentMinutes) || 0));
+  const totalMin = Math.max(0, Math.floor(Number(timedTotalMinutes) || 0));
   const rec = {bg: 'var(--color-success-muted)', fg: 'var(--color-text-success)'};
   const recSolid = {bg: 'var(--color-success)', fg: 'var(--color-on-success)'};
-  // ONE_ONLY plays each get an equal flex slice of the plays area; the repeat
-  // labels count loops remaining down to "0 left" on the final play.
+  // ONE_ONLY widths are true proportions: each play is a 20-unit mock, the
+  // buffer is bufSec real seconds, then a 10-unit cut-off tail. Adjusting
+  // Buffer visibly grows/shrinks the red segment (and shrinks the plays).
   const plays = loopN + 1;
-  const playsPct = 68;
-  const bufferPct = 20;
+  const playU = 20;
+  const tailU = 10;
+  const oneTotalU = plays * playU + bufSec + tailU;
+  const playsPct = (plays * playU / oneTotalU) * 100;
+  const bufferPct = (bufSec / oneTotalU) * 100;
   const cutPct = playsPct + bufferPct;
-  const oneDur = `${(plays + 1) * 2}s`;
+  const oneDur = `${plays * 2 + 2}s`;
   const playSegs = Array.from({length: plays}, (_, i) => ({
     ...rec,
-    w: playsPct / plays,
-    label: plays === 1 ? 'Play 1 · 0 left' : i === 0 ? 'Play 1' : `${loopN - i} left`,
+    id: 'oneOnlyLoops',
+    w: (playU / oneTotalU) * 100,
+    label: i === 0 ? 'Play 1' : i === plays - 1 ? `Loop ${i} — final` : `Loop ${i}`,
     anim: 'none',
   }));
+  const timerMainW = totalMin > 0 ? 90 : 100;
   const segments = m === 'ONE_ONLY'
     ? [
         ...playSegs,
-        {w: bufferPct, label: `Buffer ${bufSec}s`, bg: 'var(--color-error-muted)', fg: 'var(--color-text-error)', anim: 'none'},
+        ...(bufSec > 0 ? [{id: 'oneOnlyBufferSec', w: bufferPct, label: `Buffer ${bufSec}s`, bg: 'var(--color-error-muted)', fg: 'var(--color-text-error)', anim: 'none'}] : []),
         {w: 100 - cutPct, label: 'Cut off', bg: 'var(--color-background-muted)', fg: 'var(--color-text-secondary)', anim: 'none'},
       ]
     : m === 'SPLIT_EACH'
       ? [
-          {...rec, w: 34, label: 'File 1', anim: 'none'},
-          {...recSolid, w: 33, label: 'File 2 — new file', anim: 'emNewFile 6s linear infinite'},
-          {...rec, w: 33, label: 'File 3 — next play', anim: 'none'},
+          {...rec, id: 'video1', w: 34, label: 'Video 1', anim: 'none'},
+          {...recSolid, id: 'video2', w: 33, label: 'Video 2 — new file', anim: 'emNewFile 6s linear infinite'},
+          {...rec, id: 'video3', w: 33, label: 'Video 3', anim: 'none'},
         ]
       : splitMin > 0
         ? [
-            {...rec, w: 34, label: 'File 1', anim: 'none'},
-            {...recSolid, w: 33, label: 'File 2', anim: 'none'},
-            {...rec, w: 33, label: 'File 3', anim: 'none'},
+            {...rec, id: 'segmentMinutes', w: timerMainW / 3, label: 'Segment 1', anim: 'none'},
+            {...recSolid, id: 'segmentMinutes', w: timerMainW / 3, label: 'Segment 2', anim: 'none'},
+            {...rec, id: 'segmentMinutes', w: timerMainW / 3, label: 'Segment 3', anim: 'none'},
+            ...(totalMin > 0 ? [{id: 'timedTotalMinutes', w: 100 - timerMainW, label: `Stop · ${totalMin} min`, bg: 'var(--color-error-muted)', fg: 'var(--color-text-error)', anim: 'none'}] : []),
           ]
-        : [{...rec, w: 100, label: 'Recording — one continuous file', anim: 'none'}];
+        : [
+            {...rec, w: timerMainW, label: 'Recording across videos — no split', anim: 'none'},
+            ...(totalMin > 0 ? [{id: 'timedTotalMinutes', w: 100 - timerMainW, label: `Stop · ${totalMin} min`, bg: 'var(--color-error-muted)', fg: 'var(--color-text-error)', anim: 'none'}] : []),
+          ];
   const markers = m === 'ONE_ONLY'
-    ? [{pct: playsPct, label: 'last loop ends'}, {pct: cutPct, label: 'CUT', color: 'var(--color-error)', bold: true, anim: 'emDynCut linear infinite', dur: oneDur}]
+    ? [{pct: playsPct, label: 'last loop ends'}, {pct: cutPct, label: 'CUT', color: 'var(--color-error)', bold: true}]
     : m === 'SPLIT_EACH'
-      ? [{pct: 34, label: 'cut → new file', anim: 'emTickA 6s linear infinite'}, {pct: 67, label: 'cut → new file', anim: 'emTickB 6s linear infinite'}]
+      ? [{pct: 34, label: 'Video 1 ends → Video 2', anim: 'emTickA 6s linear infinite'}, {pct: 67, label: 'Video 2 ends → Video 3', anim: 'emTickB 6s linear infinite'}]
       : splitMin > 0
-        ? [{pct: 34, label: 'split → File 2', anim: 'emTickA 6s linear infinite'}, {pct: 67, label: 'split → File 3', anim: 'emTickB 6s linear infinite'}]
-        : [];
-  const caption = m === 'ONE_ONLY'
-    ? `One video only: video plays ×${plays} total (Play 1 + ${loopN} repeat${loopN === 1 ? '' : 's'}), then a ${bufSec}s buffer — cutoff happens even if a new video starts.`
-    : m === 'SPLIT_EACH'
-      ? 'Recording cuts at every video end; the next play immediately starts a new file.'
-      : splitMin > 0
-        ? `Recording rolls across ends, loops and playlists; the file splits every ${splitMin} min (File 1 → 2 → …). For continuous loop/playlist patterns only.`
-        : 'Recording rolls across ends, loops and playlists with no split (timer 0 = no split).';
+        ? [{pct: timerMainW / 3, label: 'new segment', anim: 'emTickA 6s linear infinite'}, {pct: (timerMainW / 3) * 2, label: 'new segment', anim: 'emTickB 6s linear infinite'}, ...(totalMin > 0 ? [{pct: timerMainW, label: 'STOP', color: 'var(--color-error)', bold: true}] : [])]
+        : totalMin > 0
+          ? [{pct: timerMainW, label: 'STOP', color: 'var(--color-error)', bold: true}]
+          : [];
+  const caption = focusField === 'oneOnlyBufferSec' && m === 'ONE_ONLY'
+    ? `Buffer before cutoff ${bufSec}s — the red segment is exactly this long next to each ${playU}s play. Raise it and red grows, the plays shrink.`
+    : focusField === 'oneOnlyLoops' && m === 'ONE_ONLY'
+      ? `Loops ${loopN} — the pointer plays Play 1, jumps back to the start for each loop, and only enters the buffer after the final play.`
+      : focusField === 'oneOnlyRearmMin' && m === 'ONE_ONLY'
+        ? 'Re-arm after idle decides when a fresh play may start again after cutoff — it has no segment on this timeline.'
+        : focusField === 'segmentMinutes' && m === 'TIMER'
+          ? `Segment length ${splitMin} min — a new file is cut on this clock since recording started, whatever the videos do.`
+          : focusField === 'timedTotalMinutes' && m === 'TIMER'
+            ? totalMin > 0
+              ? `Total time limit ${totalMin} min — recording stops for good at the red end, even mid-segment.`
+              : 'Total time limit 0 — recording never stops on this clock; segments cut forever.'
+            : m === 'ONE_ONLY'
+              ? `One video only: video plays ×${plays} total (Play 1 + ${loopN} repeat${loopN === 1 ? '' : 's'}), then a ${bufSec}s buffer — cutoff happens even if a new video starts.`
+              : m === 'SPLIT_EACH'
+                ? 'Recording cuts at every video end; the next play immediately starts a new file.'
+                : splitMin > 0
+                  ? `Video ends are ignored — a new segment file is cut every ${splitMin} min since start${totalMin > 0 ? `, and recording stops after ${totalMin} min total` : ''}.`
+                  : `Video ends are ignored — one file rolls across everything${totalMin > 0 ? ` until ${totalMin} min total, then stops` : ' with no split'}.`;
   const playAnim = m === 'ONE_ONLY' ? 'emDynSweep linear infinite'
     : m === 'SPLIT_EACH' ? 'emSplitSweep 6s linear infinite' : 'emTimerSweep 6s linear infinite';
+  // ONE_ONLY pointer: sweep each play, jump back to 0 at every loop until
+  // loops run out, then sweep the buffer to CUT and fade. Time shares are
+  // the same proportions as segment widths (tail = 2 time units).
+  const animTotal = plays * playU + bufSec + 2;
+  let dynStops = '';
+  for (let i = 0; i < plays; i += 1) {
+    const tEnd = ((i + 1) * playU / animTotal) * 100;
+    const lEnd = ((i + 1) * playU / oneTotalU) * 100;
+    dynStops += `${tEnd}%{left:calc(${lEnd}% - 3px);opacity:1}`;
+    if (i < plays - 1) dynStops += `${tEnd + 0.6}%{left:0;opacity:1}`;
+  }
+  const tCut = ((plays * playU + bufSec) / animTotal) * 100;
+  dynStops += `${tCut}%{left:calc(${cutPct}% - 3px);opacity:1}${Math.min(100, tCut + 4)}%{left:calc(${cutPct}% - 3px);opacity:1}${Math.min(100, tCut + 8)}%{left:calc(${cutPct}% - 3px);opacity:0}100%{left:0;opacity:0}`;
+  const timerEndPct = timerMainW;
   const marker = (mk) => (
     <div key={`${mk.pct}-${mk.label}`} className="em-anim" style={{position: 'absolute', left: `${mk.pct}%`, top: 0, transform: 'translateX(-50%)', textAlign: 'center', animation: mk.anim || 'none', animationDuration: mk.dur}}>
       <div style={{width: 2, height: 8, margin: '0 auto', background: mk.color || 'var(--color-success)'}} />
@@ -489,10 +643,9 @@ function EndModeMockup({mode, loops, bufferSec, maxFileMinutes}) {
   return (
     <div style={{pointerEvents: 'none'}}>
       <style>{`
-        @keyframes emDynSweep {0%{left:0;opacity:1}${playsPct}%{left:calc(${playsPct}% - 3px);opacity:1}${cutPct}%{left:calc(${cutPct}% - 3px);opacity:1}${cutPct + 4}%{left:calc(${cutPct}% - 3px);opacity:0}100%{left:0;opacity:0}}
-        @keyframes emDynCut {0%,${cutPct - 6}%{opacity:0}${cutPct}%,${cutPct + 4}%{opacity:1}100%{opacity:0}}
-        @keyframes emSplitSweep {0%{left:0;opacity:1}30%{left:calc(34% - 3px);opacity:1}36%{left:34%;opacity:1}64%{left:calc(67% - 3px);opacity:1}70%{left:67%;opacity:1}94%{left:calc(100% - 3px);opacity:1}100%{left:calc(100% - 3px);opacity:0}}
-        @keyframes emTimerSweep {0%{left:0;opacity:1}100%{left:calc(100% - 3px);opacity:1}}
+        @keyframes emDynSweep {0%{left:0;opacity:1}${dynStops}}
+        @keyframes emSplitSweep {0%{left:0;opacity:1}28%{left:calc(34% - 3px);opacity:1}34%{left:calc(34% - 3px);opacity:1}40%{left:calc(37% - 3px);opacity:1}62%{left:calc(67% - 3px);opacity:1}68%{left:calc(67% - 3px);opacity:1}74%{left:calc(70% - 3px);opacity:1}94%{left:calc(100% - 3px);opacity:1}100%{left:calc(100% - 3px);opacity:0}}
+        @keyframes emTimerSweep {0%{left:0;opacity:1}92%{left:calc(${timerEndPct}% - 3px);opacity:1}97%{left:calc(${timerEndPct}% - 3px);opacity:0}100%{left:0;opacity:0}}
         @keyframes emTickA {0%,28%{opacity:.25}34%,44%{opacity:1}50%,100%{opacity:.25}}
         @keyframes emTickB {0%,60%{opacity:.25}66%,76%{opacity:1}82%,100%{opacity:.25}}
         @keyframes emNewFile {0%,32%{opacity:.35}38%,92%{opacity:1}100%{opacity:.35}}
@@ -502,11 +655,11 @@ function EndModeMockup({mode, loops, bufferSec, maxFileMinutes}) {
         <Text type="label">Video-end timeline preview</Text>
         <div style={{position: 'relative', display: 'flex', height: 30, borderRadius: 8, overflow: 'hidden', border: '1px solid var(--color-border)'}}>
           {segments.map((s, i) => (
-            <div key={i} className="em-anim" style={{width: `${s.w}%`, background: s.bg, color: s.fg, display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 11, fontWeight: 600, whiteSpace: 'nowrap', overflow: 'hidden', animation: s.anim}}>
-              {s.label}
+            <div key={i} className="em-anim" style={{width: `${s.w}%`, background: s.bg, color: s.fg, display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 11, fontWeight: focusField === s.id ? 700 : 600, whiteSpace: 'nowrap', overflow: 'hidden', animation: s.anim, opacity: focusField && s.id && focusField !== s.id ? 0.4 : 1, boxShadow: focusField === s.id ? 'inset 0 0 0 2px var(--color-border-success)' : 'none', transition: 'width .25s ease, opacity .15s ease'}}>
+              {s.w >= 8 ? s.label : ''}
             </div>
           ))}
-          <div className="em-anim" style={{position: 'absolute', top: 0, bottom: 0, width: 3, background: 'var(--color-text-primary)', borderRadius: 2, animation: playAnim, animationDuration: m === 'ONE_ONLY' ? oneDur : undefined}} />
+          <div className="em-anim" style={{position: 'absolute', top: 0, bottom: 0, width: 3, zIndex: 2, background: 'var(--color-text-primary)', borderRadius: 2, animation: playAnim, animationDuration: m === 'ONE_ONLY' ? oneDur : undefined}} />
         </div>
         {markers.length > 0 && <div style={{position: 'relative', height: 34}}>{markers.map(marker)}</div>}
         <Text type="supporting">{caption}</Text>
@@ -520,7 +673,7 @@ function EndModeMockup({mode, loops, bufferSec, maxFileMinutes}) {
 // (grey no-playback gap if the wait expires) / keep recording through
 // the pause (grey paused segment) / ask and await the answer (timeline
 // ends on the prompt, recording still running).
-function PauseModeMockup({mode, graceSec, promptTimeoutSec}) {
+function PauseModeMockup({mode, graceSec, promptTimeoutSec, focusField}) {
   const m = ['STOP_NOW', 'WAIT_X', 'KEEP', 'PROMPT'].includes(mode) ? mode : 'STOP_NOW';
   const grace = Math.max(0, Math.floor(Number(graceSec) || 0));
   const promptSec = Math.max(0, Math.floor(Number(promptTimeoutSec) || 0));
@@ -533,11 +686,13 @@ function PauseModeMockup({mode, graceSec, promptTimeoutSec}) {
     fg: 'var(--color-text-secondary)',
     bgImage: 'repeating-linear-gradient(45deg, var(--color-border) 0 1px, transparent 1px 7px)',
   };
-  // Wait width is capped/scaled for display so big values still fit;
-  // the label always shows the true seconds.
-  const graceW = Math.min(38, Math.max(26, 18 + grace * 0.3));
-  const waitRecW = 22;
-  const waitGapW = 22;
+  // WAIT_X widths are true proportions against 20-unit mock recording /
+  // no-playback / resumed stretches: the yellow Wait segment is exactly
+  // graceSec long next to them, so stepping Wait grows/shrinks it for real.
+  const waitTotalU = 20 + grace + 20 + 20;
+  const graceW = (grace / waitTotalU) * 100;
+  const waitRecW = (20 / waitTotalU) * 100;
+  const waitGapW = (20 / waitTotalU) * 100;
   const keepRecW = 26;
   const keepPausedW = 38;
   const segments = m === 'STOP_NOW'
@@ -548,8 +703,8 @@ function PauseModeMockup({mode, graceSec, promptTimeoutSec}) {
     : m === 'WAIT_X'
       ? [
           {...rec, w: waitRecW, label: 'Recording'},
-          {...waiting, w: graceW, label: `Wait ${grace}s`},
-          {...empty, w: waitGapW, label: 'No playback'},
+          {...waiting, id: 'pauseGraceSec', w: graceW, label: `Wait ${grace}s — still recording`},
+          {...empty, w: waitGapW, label: 'No playback — stopped'},
           {...rec, w: 100 - waitRecW - graceW - waitGapW, label: 'Recording resumes'},
         ]
       : m === 'KEEP'
@@ -560,7 +715,7 @@ function PauseModeMockup({mode, graceSec, promptTimeoutSec}) {
           ]
         : [
             {...rec, w: 26, label: 'Recording'},
-            {...waiting, w: 74, label: `Ask — auto-keep in ${promptSec}s`},
+            {...waiting, id: 'promptTimeoutSec', w: 74, label: `Ask — auto-keep in ${promptSec}s`},
           ];
   const markers = m === 'STOP_NOW'
     ? [{pct: 32, label: 'pause → stop'}]
@@ -575,13 +730,17 @@ function PauseModeMockup({mode, graceSec, promptTimeoutSec}) {
             {pct: keepRecW + keepPausedW, label: 'You resume'},
           ]
         : [{pct: 26, label: 'pause → ask'}];
-  const caption = m === 'STOP_NOW'
-    ? `Recording stops as soon as playback pauses (red segment) — resuming playback later starts a new recording.`
-    : m === 'WAIT_X'
-      ? `Recording keeps rolling for ${grace}s of pause — you may resume any time during the wait and the same recording continues. If the wait runs out, the solid pointer stops and recording stops; the ghost pointer shows time passing with no playback until you resume at the end of the grey gap (label shows the true ${grace}s; the segment is capped on screen).`
-      : m === 'KEEP'
-        ? 'Recording keeps rolling straight through the pause — the grey segment is video paused but still recording. Resume any time; the same file never breaks.'
-        : `A prompt appears when playback pauses and recording continues awaiting your answer; if nobody answers, it auto-keeps recording after ${promptSec}s. The timeline ends on the prompt — there is no resume segment.`;
+  const caption = focusField === 'pauseGraceSec' && m === 'WAIT_X'
+    ? `Wait before stopping ${grace}s — the yellow segment is exactly this long; recording rolls through it and stops only if nothing resumes by its end. Raise it and yellow grows.`
+    : focusField === 'promptTimeoutSec' && m === 'PROMPT'
+      ? `Prompt auto-keep delay ${promptSec}s — an unanswered prompt keeps recording after this long.`
+      : m === 'STOP_NOW'
+        ? `Recording stops as soon as playback pauses (red segment) — resuming playback later starts a new recording.`
+        : m === 'WAIT_X'
+          ? `Recording keeps rolling for ${grace}s of pause — you may resume any time during the wait and the same recording continues. If the wait runs out, the solid pointer stops and recording stops; the ghost pointer shows time passing with no playback until you resume at the end of the grey gap.`
+          : m === 'KEEP'
+            ? 'Recording keeps rolling straight through the pause — the grey segment is video paused but still recording. Resume any time; the same file never breaks.'
+            : `A prompt appears when playback pauses and recording continues awaiting your answer; if nobody answers, it auto-keeps recording after ${promptSec}s. The timeline ends on the prompt — there is no resume segment.`;
   const playAnim = m === 'STOP_NOW'
     ? 'pmStopSweep 6s linear infinite'
     : m === 'PROMPT'
@@ -595,9 +754,12 @@ function PauseModeMockup({mode, graceSec, promptTimeoutSec}) {
   // are dynamic because the wait segment width scales with graceSec.
   const waitEndPct = waitRecW + graceW;
   const gapEndPct = waitEndPct + waitGapW;
+  const tPause = (20 / waitTotalU) * 100;
+  const tWaitEnd = ((20 + grace) / waitTotalU) * 100;
+  const tGapEnd = ((40 + grace) / waitTotalU) * 100;
   const waitKeyframes = `
-    @keyframes pmWaitSweep {0%{left:0;opacity:1}40%{left:calc(${waitEndPct}% - 3px);opacity:1}70%{left:calc(${waitEndPct}% - 3px);opacity:1}71%{left:calc(${gapEndPct}% - 3px);opacity:1}92%{left:calc(100% - 3px);opacity:1}97%{left:calc(100% - 3px);opacity:0}100%{left:0;opacity:0}}
-    @keyframes pmWaitGhost {0%{left:calc(${waitEndPct}% - 3px);opacity:0}40%{left:calc(${waitEndPct}% - 3px);opacity:0}42%{left:calc(${waitEndPct}% - 3px);opacity:.55}70%{left:calc(${gapEndPct}% - 3px);opacity:.55}72%{left:calc(${gapEndPct}% - 3px);opacity:0}100%{left:calc(${gapEndPct}% - 3px);opacity:0}}`;
+    @keyframes pmWaitSweep {0%{left:0;opacity:1}${tPause}%{left:calc(${waitRecW}% - 3px);opacity:1}${tWaitEnd}%{left:calc(${waitEndPct}% - 3px);opacity:1}${tGapEnd}%{left:calc(${waitEndPct}% - 3px);opacity:1}${Math.min(100, tGapEnd + 0.8)}%{left:calc(${gapEndPct}% - 3px);opacity:1}95%{left:calc(100% - 3px);opacity:1}98%{left:calc(100% - 3px);opacity:0}100%{left:0;opacity:0}}
+    @keyframes pmWaitGhost {0%{left:calc(${waitEndPct}% - 3px);opacity:0}${tWaitEnd}%{left:calc(${waitEndPct}% - 3px);opacity:0}${Math.min(100, tWaitEnd + 2)}%{left:calc(${waitEndPct}% - 3px);opacity:.55}${tGapEnd}%{left:calc(${gapEndPct}% - 3px);opacity:.55}${Math.min(100, tGapEnd + 3)}%{left:calc(${gapEndPct}% - 3px);opacity:0}100%{left:calc(${gapEndPct}% - 3px);opacity:0}}`;
   
   return (
     <div style={{pointerEvents: 'none'}}>
@@ -612,8 +774,8 @@ function PauseModeMockup({mode, graceSec, promptTimeoutSec}) {
         <Text type="label">Pause timeline preview</Text>
         <div style={{position: 'relative', display: 'flex', height: 30, borderRadius: 8, overflow: 'hidden', border: '1px solid var(--color-border)'}}>
           {segments.map((s, i) => (
-            <div key={i} style={{width: `${s.w}%`, backgroundColor: s.bg, backgroundImage: s.bgImage || 'none', color: s.fg, display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 11, fontWeight: 600, whiteSpace: 'nowrap', overflow: 'hidden'}}>
-              {s.label}
+            <div key={i} style={{width: `${s.w}%`, backgroundColor: s.bg, backgroundImage: s.bgImage || 'none', color: s.fg, display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 11, fontWeight: focusField === s.id ? 700 : 600, whiteSpace: 'nowrap', overflow: 'hidden', opacity: focusField && s.id && focusField !== s.id ? 0.4 : 1, boxShadow: focusField === s.id ? 'inset 0 0 0 2px var(--color-border-success)' : 'none', transition: 'width .25s ease, opacity .15s ease'}}>
+              {s.w >= 8 ? s.label : (s.id === 'pauseGraceSec' ? `${grace}s` : '')}
             </div>
           ))}
           <div className="pm-anim" style={{position: 'absolute', top: 0, bottom: 0, width: 3, background: 'var(--color-text-primary)', borderRadius: 2, animation: playAnim}} />
@@ -1193,7 +1355,6 @@ function Options() {
 
           {activeTab.sections.map((title, i) => (
             <span key={title}>
-              {(i > 0 || tab === 'connection') && <Divider />}
               <SectionBlock
                 section={SECTIONS.find((s) => s.title === title)}
                 settings={settings}
@@ -1204,18 +1365,29 @@ function Options() {
                 onFieldBlur={() => setFocusField(null)}
                 locked={locked}
                 header={
-                  title === 'On End' ? (
+                  title === 'On Start' ? (
+                    <StartModeMockup
+                      delaySec={settings.startDelaySec}
+                      holdSec={settings.playbackHoldSec}
+                      scope={settings.startScope}
+                      minSec={settings.minDurationSec}
+                      focusField={focusField}
+                    />
+                  ) : title === 'On End' ? (
                     <EndModeMockup
                       mode={settings.endScope}
                       loops={settings.oneOnlyLoops}
                       bufferSec={settings.oneOnlyBufferSec}
-                      maxFileMinutes={settings.maxFileMinutes}
+                      segmentMinutes={settings.segmentMinutes}
+                      timedTotalMinutes={settings.timedTotalMinutes}
+                      focusField={focusField}
                     />
                   ) : title === 'On Pause' ? (
                     <PauseModeMockup
                       mode={settings.pauseMode}
                       graceSec={settings.pauseGraceSec}
                       promptTimeoutSec={settings.promptTimeoutSec}
+                      focusField={focusField}
                     />
                   ) : null
                 }

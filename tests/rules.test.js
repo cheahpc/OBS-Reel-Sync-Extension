@@ -30,7 +30,8 @@ const S = () => ({
   pauseGraceSec: 30,
   endScope: 'TIMER',
   gapWindowSec: 60,
-  maxFileMinutes: 0,
+  segmentMinutes: 0,
+  timedTotalMinutes: 0,
   oneOnlyLoops: 0,
   oneOnlyBufferSec: 0,
   adsMode: 'PAUSE_WITH_BUFFER',
@@ -38,6 +39,11 @@ const S = () => ({
   resumeEarlySec: 2,
   promptTimeoutSec: 60,
   oneOnlyRearmMin: 5,
+  startDelaySec: 0,
+  playbackHoldSec: 0,
+  startScope: 'ANY',
+  minDurationSec: 30,
+  recordingArmed: true,
 });
 
 const PLAY = (tabId, recordingNow = false) => ({ kind: 'PLAY', tabId, videoId: 'v1', recordingNow });
@@ -218,4 +224,83 @@ test('ENDED in one tab never stops while another tab plays', () => {
 test('MAXFILE_DUE restarts an owned recording', () => {
   const st = { ...initialState(), phase: 'RECORDING', owned: true, playingTabs: { [tabVideoKey('a', 'v1')]: 1 } };
   assert.equal(decide(st, { kind: 'MAXFILE_DUE' }, S(), 0).action, 'RESTART');
+});
+
+test('MAXFILE_DUE stops for good once the timed total limit is reached', () => {
+  const settings = { ...S(), segmentMinutes: 10, timedTotalMinutes: 25 };
+  const st = { ...initialState(), phase: 'RECORDING', owned: true, sessionStartMs: 1000, recordStartMs: 600_000, playingTabs: { [tabVideoKey('a', 'v1')]: 1 } };
+  assert.equal(decide(st, { kind: 'MAXFILE_DUE' }, settings, 1000 + 10 * 60_000).action, 'RESTART'); // segment cut
+  assert.equal(decide(st, { kind: 'MAXFILE_DUE' }, settings, 1000 + 25 * 60_000).action, 'STOP'); // total hit
+});
+
+test('On Start: disarmed play never starts', () => {
+  assert.equal(decide(initialState(), PLAY('a'), { ...S(), recordingArmed: false }, 0).action, 'NONE');
+});
+
+test('On Start: videos shorter than the minimum never start; unknown duration is not gated', () => {
+  const short = { kind: 'PLAY', tabId: 'a', videoId: 'v1', durationSec: 10 };
+  const long = { kind: 'PLAY', tabId: 'a', videoId: 'v1', durationSec: 120 };
+  assert.equal(decide(initialState(), short, S(), 0).action, 'NONE');
+  assert.equal(decide(initialState(), long, S(), 0).action, 'START');
+  assert.equal(decide(initialState(), PLAY('a'), S(), 0).action, 'START'); // no durationSec
+});
+
+test('On Start: fullscreen-only gate needs event.fullscreen', () => {
+  const settings = { ...S(), startScope: 'FULLSCREEN_ONLY' };
+  assert.equal(decide(initialState(), PLAY('a'), settings, 0).action, 'NONE');
+  assert.equal(decide(initialState(), { ...PLAY('a'), fullscreen: true }, settings, 0).action, 'START');
+});
+
+test('On Start: playback hold starts recording now and carries holdMs', () => {
+  const d = decide(initialState(), PLAY('a'), { ...S(), playbackHoldSec: 3 }, 0);
+  assert.equal(d.action, 'START');
+  assert.equal(d.holdMs, 3000);
+});
+
+test('On Start: delayed start schedules START_DELAY, START_DUE starts only while pending', () => {
+  const settings = { ...S(), startDelaySec: 5, playbackHoldSec: 2 };
+  const d = decide(initialState(), PLAY('a'), settings, 0);
+  assert.equal(d.action, 'SCHEDULE');
+  assert.equal(d.timer, 'START_DELAY');
+  assert.equal(d.delayMs, 5000);
+  // No pending start recorded yet -> due is a no-op.
+  assert.equal(decide(initialState(), { kind: 'START_DUE' }, settings, 5000).action, 'NONE');
+  const st = reduce(initialState(), d, PLAY('a'), 0, settings);
+  assert.deepEqual(st.pendingStart, { tabId: 'a', videoId: 'v1', frameId: null });
+  // A second play while pending does not double-schedule.
+  assert.equal(decide(st, PLAY('a'), settings, 1000).action, 'NONE');
+  const dDue = decide(st, { kind: 'START_DUE' }, settings, 5000);
+  assert.equal(dDue.action, 'START');
+  assert.equal(dDue.holdMs, 2000);
+  assert.equal(reduce(st, dDue, { kind: 'START_DUE', ...st.pendingStart }, 5000, settings).pendingStart, null);
+});
+
+test('On Start: pausing the pending video cancels the delayed start', () => {
+  const settings = { ...S(), startDelaySec: 5 };
+  let st = reduce(initialState(), decide(initialState(), PLAY('a'), settings, 0), PLAY('a'), 0, settings);
+  assert.ok(st.pendingStart);
+  st = reduce(st, { action: 'NONE' }, PAUSE('a'), 1000, settings);
+  assert.equal(st.pendingStart, null);
+  assert.equal(decide(st, { kind: 'START_DUE' }, settings, 5000).action, 'NONE');
+});
+
+test('HOLD_CANCEL mid-delay stops recording immediately, bypassing pause grace', () => {
+  const running = { ...initialState(), phase: 'RECORDING', owned: true, playingTabs: { [tabVideoKey('a', 'v1')]: 1 } };
+  // WAIT_X would normally schedule a 30s grace; an abort stops now.
+  assert.equal(decide(running, { kind: 'HOLD_CANCEL', tabId: 'a', videoId: 'v1' }, S(), 1000).action, 'STOP');
+  assert.equal(decide(initialState(), { kind: 'HOLD_CANCEL', tabId: 'a', videoId: 'v1' }, S(), 1000).action, 'NONE');
+});
+
+test('HOLD_CANCEL cancels a pending delayed start (delay+hold combo)', () => {
+  const settings = { ...S(), startDelaySec: 5, playbackHoldSec: 3 };
+  let st = reduce(initialState(), decide(initialState(), PLAY('a'), settings, 0), PLAY('a'), 0, settings);
+  assert.ok(st.pendingStart);
+  st = reduce(st, { action: 'NONE' }, { kind: 'HOLD_CANCEL', tabId: 'a', videoId: 'v1' }, 1000, settings);
+  assert.equal(st.pendingStart, null);
+  assert.equal(decide(st, { kind: 'START_DUE' }, settings, 5000).action, 'NONE');
+});
+
+test('cold START stamps sessionStartMs (timed-total clock)', () => {
+  const st = reduce(initialState(), { action: 'START' }, PLAY('a'), 1234, S());
+  assert.equal(st.sessionStartMs, 1234);
 });

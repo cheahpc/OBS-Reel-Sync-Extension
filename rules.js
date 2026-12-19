@@ -17,6 +17,8 @@ export function initialState() {
     adActive: false,
     promptOpen: false,
     recordStartMs: 0,
+    sessionStartMs: 0, // first cold START of the session (timed-total clock)
+    pendingStart: null, // {tabId, videoId, frameId} waiting out startDelaySec
   };
 }
 
@@ -50,6 +52,8 @@ export function decide(state, event, s, nowMs) {
       return { action: 'NONE' };
 
     case 'PLAY': {
+      // Disarmed in the popup: play never autostarts a recording.
+      if (s.recordingArmed === false) return { action: 'NONE' };
       // Cold play autostarts recording (START below arms the session);
       // if OBS is already recording, background adopts it before decide.
       if (s.endScope === 'ONE_ONLY' && state.oneOnlyFired) {
@@ -63,7 +67,35 @@ export function decide(state, event, s, nowMs) {
         return { action: 'NONE' }; // reduce() marks foreign
       }
       if (state.phase === 'RECORDING' || state.phase === 'RECORD_PAUSED') return { action: 'NONE' };
-      return { action: 'START' };
+      if (state.pendingStart) return { action: 'NONE' }; // a start is already counting down
+      // On Start gates: minimum length (only when finite duration is known)
+      // and fullscreen-only.
+      const dur = event.durationSec;
+      if (Number.isFinite(dur) && dur > 0 && dur < (s.minDurationSec ?? 30)) return { action: 'NONE' };
+      if (s.startScope === 'FULLSCREEN_ONLY' && !event.fullscreen) return { action: 'NONE' };
+      const holdMs = Math.max(0, Number(s.playbackHoldSec) || 0) * 1000;
+      const delayMs = Math.max(0, Number(s.startDelaySec) || 0) * 1000;
+      if (delayMs > 0) return { action: 'SCHEDULE', timer: 'START_DELAY', delayMs };
+      return holdMs > 0 ? { action: 'START', holdMs } : { action: 'START' };
+    }
+
+    case 'START_DUE': {
+      // Delayed start elapsed: only honour it if the play that scheduled
+      // it is still pending (a pause ended the wait clears pendingStart).
+      if (s.recordingArmed === false) return { action: 'NONE' };
+      if (!state.pendingStart || state.phase === 'RECORDING' || state.phase === 'RECORD_PAUSED') return { action: 'NONE' };
+      const holdMs = Math.max(0, Number(s.playbackHoldSec) || 0) * 1000;
+      return holdMs > 0 ? { action: 'START', holdMs } : { action: 'START' };
+    }
+
+    case 'RELEASE_DUE':
+      return { action: 'NONE' }; // background just plays the held video
+
+    case 'HOLD_CANCEL': {
+      // User paused/interacted mid-delay: reset — recording stops now
+      // (no pause-grace wait) and the delay mechanism is cancelled.
+      if (state.phase === 'RECORDING' && (state.owned || state.adopted)) return { action: 'STOP' };
+      return { action: 'NONE' };
     }
 
     case 'PAUSE': {
@@ -138,8 +170,14 @@ export function decide(state, event, s, nowMs) {
       return { action: 'NONE' }; // auto-Keep; background closes the notification
 
     case 'MAXFILE_DUE': {
-      if (state.phase === 'RECORDING' && (state.owned || state.adopted)) return { action: 'RESTART' };
-      return { action: 'NONE' };
+      if (state.phase !== 'RECORDING' || !(state.owned || state.adopted)) return { action: 'NONE' };
+      // Timed segments: once the total limit since session start is hit,
+      // stop for good instead of cutting a new segment.
+      const totalMin = Math.max(0, Number(s.timedTotalMinutes) || 0);
+      if (totalMin > 0 && state.sessionStartMs && nowMs - state.sessionStartMs >= totalMin * 60_000) {
+        return { action: 'STOP' };
+      }
+      return { action: 'RESTART' };
     }
 
     default:
@@ -173,12 +211,24 @@ export function reduce(state, decision, event, nowMs, settings) {
     }
     if (event.kind === 'AD_START') next.adActive = true;
     if (event.kind === 'AD_END') next.adActive = false;
-    if (event.kind === 'REARM') { next.oneOnlyFired = false; next.oneOnlyVideoKey = null; next.endLoops = 0; }
+    if (event.kind === 'REARM') { next.oneOnlyFired = false; next.oneOnlyVideoKey = null; next.endLoops = 0; next.pendingStart = null; }
+    // Pausing/ending the video a delayed start is counting down for
+    // cancels that start (HOLD_CANCEL = user abort mid-delay, same reset).
+    if ((event.kind === 'PAUSE' || event.kind === 'ENDED' || event.kind === 'HOLD_CANCEL') && next.pendingStart) {
+      const p = next.pendingStart;
+      const sameTab = String(event.tabId ?? '') === String(p.tabId ?? '');
+      if (sameTab && (event.abandoned || String(event.videoId ?? '') === String(p.videoId ?? ''))) next.pendingStart = null;
+    }
+    if (event.kind === 'PLAY' && decision.action === 'SCHEDULE' && decision.timer === 'START_DELAY') {
+      next.pendingStart = { tabId: event.tabId ?? null, videoId: event.videoId ?? null, frameId: event.frameId ?? null };
+    }
   }
   switch (decision.action) {
     case 'START':
       next.phase = 'RECORDING';
       next.recordStartMs = nowMs;
+      next.sessionStartMs = nowMs; // cold start: timed-total clock starts here
+      next.pendingStart = null;
       next.sessionArmed = true;
       next.adopted = false;
       next.owned = false; // background sets true after StartRecord succeeds
@@ -188,6 +238,7 @@ export function reduce(state, decision, event, nowMs, settings) {
       break;
     case 'STOP':
       next.phase = 'IDLE';
+      next.pendingStart = null; // sessionStartMs survives stops; next cold START resets it
       next.owned = false;
       next.adopted = false; // sessionArmed persists: next PLAY may START a new file
       next.foreign = false;

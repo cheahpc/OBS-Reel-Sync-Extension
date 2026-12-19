@@ -7,19 +7,23 @@ export const DEFAULTS = {
   dryRun: false, // rehearsal only, toggled in the settings page
   pauseMode: 'WAIT_X', // STOP_NOW | WAIT_X | KEEP | PROMPT
   pauseGraceSec: 30,
-  endScope: 'TIMER', // ONE_ONLY | SPLIT_EACH | TIMER
+  endScope: 'TIMER', // ONE_ONLY | SPLIT_EACH | TIMER (timed segments, ignores ends)
   gapWindowSec: 60, // deprecated; kept for storage compat, unused by rules
-  maxFileMinutes: 0, // TIMER split interval; 0 = no split
+  segmentMinutes: 0, // TIMER: new file every N min; 0 = no segment split
+  timedTotalMinutes: 0, // TIMER: stop for good after N min since start; 0 = no total limit
+  startDelaySec: 0, // On Start: wait N sec after play before recording starts
+  playbackHoldSec: 0, // On Start: keep video paused N sec after recording starts, then play
+  startScope: 'ANY', // ANY | FULLSCREEN_ONLY
+  recordingArmed: true, // popup Arm/Disarm toggle (autostart on play)
   oneOnlyLoops: 0, // ONE_ONLY: repeats allowed after first end before cutoff
   oneOnlyBufferSec: 0, // ONE_ONLY: seconds between final end and cutoff
   adsMode: 'PAUSE_WITH_BUFFER', // INCLUDE | PAUSE_WITH_BUFFER
   adPauseDelaySec: 2,
   resumeEarlySec: 2,
   promptTimeoutSec: 60,
-  triggerStrictness: 'STRICT', // STRICT | LOOSE
   obsUrl: 'ws://127.0.0.1:4455',
   obsPassword: '',
-  minClipSec: 30,
+  minDurationSec: 30, // On Start: ignore videos shorter than this (seconds)
   oneOnlyRearmMin: 5,
   siteBlocklist: [],
 };
@@ -49,6 +53,13 @@ export async function getSettings(store = defaultStore()) {
   delete merged.masterMode;
   // Legacy migration: CONTINUOUS (gap-window scope) is now TIMER.
   if (merged.endScope === 'CONTINUOUS') merged.endScope = 'TIMER';
+  // Legacy migrations: maxFileMinutes -> segmentMinutes, minClipSec ->
+  // minDurationSec; the old strictness setting is gone entirely.
+  if (saved.segmentMinutes == null && saved.maxFileMinutes != null) merged.segmentMinutes = saved.maxFileMinutes;
+  delete merged.maxFileMinutes;
+  if (saved.minDurationSec == null && saved.minClipSec != null) merged.minDurationSec = saved.minClipSec;
+  delete merged.minClipSec;
+  delete merged.triggerStrictness;
   return merged;
 }
 

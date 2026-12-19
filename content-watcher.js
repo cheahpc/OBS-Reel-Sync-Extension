@@ -6,15 +6,22 @@
   var MIN_VISIBLE_W = 200;
 
   // Pure filter. el: {muted, autoplay, videoWidth|clientWidth|width, duration}.
+  // Baseline sanity always applies (muted-autoplay preview storms, tiny
+  // players); the On Start minimum-length rule drops short clips.
   function classifyVideo(el, settings) {
-    var s = settings || { triggerStrictness: 'STRICT', minClipSec: 30 };
-    if (s.triggerStrictness !== 'STRICT') return 'recordable';
+    var s = settings || { minDurationSec: 30 };
     if (el.muted && el.autoplay) return 'ignored:muted-autoplay';
     var w = el.videoWidth || el.clientWidth || el.width || 0;
     if (w && w < MIN_VISIBLE_W) return 'ignored:tiny';
+    var minSec = s.minDurationSec != null ? s.minDurationSec : (s.minClipSec != null ? s.minClipSec : 30);
     var d = el.duration;
-    if (Number.isFinite(d) && d < (s.minClipSec == null ? 30 : s.minClipSec)) return 'ignored:short';
+    if (Number.isFinite(d) && d < minSec) return 'ignored:short';
     return 'recordable';
+  }
+
+  function isFullscreenVideo(video) {
+    var fs = document.fullscreenElement;
+    return !!fs && (fs === video || (fs.contains && fs.contains(video)));
   }
 
   function snapshot(video, id) {
@@ -22,7 +29,8 @@
       type: 'OBS-AUTO',
       videoId: id,
       currentTime: video.currentTime || 0,
-      duration: video.duration,
+      duration: effDuration(video),
+      fullscreen: isFullscreenVideo(video),
       audible: !video.muted && video.volume > 0,
       width: video.videoWidth || video.clientWidth || 0,
     };
@@ -34,6 +42,12 @@
     } catch (e) {
       /* extension context gone; ignore */
     }
+  }
+
+  // Pure: mid-delay user abort -> background message (null when no video).
+  function holdCancelMsg(videoId) {
+    if (!videoId) return null;
+    return { type: 'OBS-AUTO', event: 'HOLD_CANCEL', videoId: videoId };
   }
 
   // Pure: in-page prompt answer -> background message (null when invalid).
@@ -116,7 +130,50 @@
     videos.forEach(function (video) {
       if (known.has(video)) return;
       var id = 'v' + (track.next = (track.next || 0) + 1);
-      known.set(video, { id: id, rec: false, endedSent: false, maxCt: 0, lastCt: 0, stalled: false, pauseSent: false, src: video.currentSrc || video.src || '' });
+      known.set(video, { id: id, rec: false, endedSent: false, maxCt: 0, lastCt: 0, stalled: false, pauseSent: false, hold: false, ownPause: false, released: false, holdTimer: 0, src: video.currentSrc || video.src || '' });
+      // On Start playback hold: pause a fresh play, tell background (it
+      // starts/delays recording), and play for real when told (CMD) — or
+      // after hold+delay+buffer on our own, so a rejected play (gate,
+      // disarmed) is never stranded paused.
+      var entryRef = known.get(video);
+      entryRef._releaseHold = function () {
+        if (entryRef.holdTimer) clearTimeout(entryRef.holdTimer);
+        entryRef.holdTimer = 0;
+        entryRef.hold = false;
+        entryRef.ownPause = false;
+        entryRef.released = true;
+        try {
+          var p = video.play();
+          if (p && p.catch) p.catch(function () {});
+        } catch (e) { /* player refused; next user play works normally */ }
+      };
+      entryRef._holdVideo = function () {
+        entryRef.hold = true;
+        entryRef.stalled = false;
+        entryRef.rec = true;
+        entryRef.endedSent = false;
+        entryRef.pauseSent = false;
+        entryRef.ownPause = true; // the pause() below is ours, not the user's
+        try { video.pause(); } catch (e) { /* ignore */ }
+        send(Object.assign(snapshot(video, id), { event: 'PLAY', held: true }));
+        var waitMs = ((settings && settings.playbackHoldSec) || 0) * 1000
+          + ((settings && settings.startDelaySec) || 0) * 1000 + 1500;
+        if (entryRef.holdTimer) clearTimeout(entryRef.holdTimer);
+        entryRef.holdTimer = setTimeout(function () { entryRef._releaseHold(); }, waitMs);
+      };
+      // User pauses/plays mid-delay: abort the delay (background stops any
+      // recording it started and cancels pending starts/releases) and
+      // leave the video paused — never auto-play after a user abort.
+      entryRef._cancelHold = function (fromPlay) {
+        if (entryRef.holdTimer) clearTimeout(entryRef.holdTimer);
+        entryRef.holdTimer = 0;
+        entryRef.hold = false;
+        if (fromPlay) {
+          entryRef.ownPause = true;
+          try { video.pause(); } catch (e) { /* ignore */ }
+        }
+        send(Object.assign(snapshot(video, id), { event: 'HOLD_CANCEL' }));
+      };
       video.addEventListener('waiting', function () {
         var entry = known.get(video);
         if (entry) entry.stalled = true;
@@ -132,6 +189,15 @@
       video.addEventListener('play', function () {
         if (classifyVideo(video, settings) !== 'recordable') return;
         var entry = known.get(video);
+        if (entry.hold) { // user hit play/pause mid-hold: abort the delay
+          entry._cancelHold(true);
+          return;
+        }
+        if (!entry.released && settings && settings.playbackHoldSec > 0) {
+          entry._holdVideo();
+          return;
+        }
+        entry.released = false;
         entry.stalled = false;
         entry.rec = true;
         entry.endedSent = false; // replay after end re-arms
@@ -172,6 +238,8 @@
       });
       video.addEventListener('pause', function () {
         var entry = known.get(video);
+        if (entry && entry.hold && entry.ownPause) { entry.ownPause = false; return; } // our own hold pause
+        if (entry && entry.hold) { entry._cancelHold(false); return; } // genuine user pause mid-hold: abort delay
         if (isStallPause(video, entry)) return; // auto-pause on buffering stall is not a user pause
         if (!gateEvent('PAUSE', entry && entry.rec, classifyVideo(video, settings))) return;
         if (entry) entry.pauseSent = true;
@@ -236,6 +304,7 @@
           if (entry.rec && !entry.endedSent) {
             send(Object.assign(snapshot(video, entry.id), { event: 'PAUSE' }));
           }
+          if (entry.holdTimer) clearTimeout(entry.holdTimer);
           known.delete(video);
           return;
         }
@@ -276,7 +345,7 @@
         // late): a recordable video sitting paused must tell the
         // background once, or its playingTabs key blocks every later
         // PAUSE -> STOP_NOW decision.
-        if (entry.rec && !entry.endedSent && video.paused && !entry.pauseSent && !isStallPause(video, entry)) {
+        if (entry.rec && !entry.hold && !entry.endedSent && video.paused && !entry.pauseSent && !isStallPause(video, entry)) {
           entry.pauseSent = true;
           send(Object.assign(snapshot(video, entry.id), { event: 'PAUSE' }));
         }
@@ -295,16 +364,32 @@
     var overlayTimer = 0;
     var promptEl = null;
     var promptTimer = 0;
+    // Countdown/prompt must survive fullscreen: body children don't render
+    // inside the fullscreen top layer, so parent overlays to the fullscreen
+    // element (native <video> fullscreen can't render children — popover
+    // top layer instead) and re-parent on every fullscreenchange.
+    function attachOverlay(el) {
+      var fs = document.fullscreenElement;
+      if (fs && fs.localName !== 'video') { fs.appendChild(el); return; }
+      document.body.appendChild(el);
+      if (fs) {
+        try { el.setAttribute('popover', 'manual'); el.showPopover(); } catch (e) { /* body fallback already attached */ }
+      }
+    }
+    function detachOverlay(el) {
+      try { if (el.hidePopover) el.hidePopover(); } catch (e) { /* not popover-shown */ }
+      el.remove();
+    }
     function promptHide() {
       if (promptTimer) clearInterval(promptTimer);
       promptTimer = 0;
-      if (promptEl) promptEl.remove();
+      if (promptEl) detachOverlay(promptEl);
       promptEl = null;
     }
     function overlayHide() {
       if (overlayTimer) clearInterval(overlayTimer);
       overlayTimer = 0;
-      if (overlayEl) overlayEl.remove();
+      if (overlayEl) detachOverlay(overlayEl);
       overlayEl = null;
       promptHide();
     }
@@ -315,7 +400,7 @@
       var el = document.createElement('div');
       el.setAttribute('style', 'position:fixed;left:50%;bottom:18px;transform:translateX(-50%);width:260px;max-width:80vw;background:rgba(10,10,10,.82);color:#fff;border-radius:10px;padding:8px 14px 10px;font:12px system-ui,sans-serif;z-index:2147483647;box-shadow:0 4px 16px rgba(0,0,0,.45);pointer-events:none');
       el.innerHTML = '<div style="text-align:center;margin-bottom:6px"></div><div style="height:6px;border-radius:3px;background:rgba(255,255,255,.25);overflow:hidden"><div style="height:100%;border-radius:3px;background:' + (isPause ? '#e9af08' : '#f2555a') + ';width:100%"></div></div>';
-      document.body.appendChild(el);
+      attachOverlay(el);
       overlayEl = el;
       var label = el.firstChild;
       var fill = el.lastChild.firstChild;
@@ -343,7 +428,7 @@
         + '<button type="button" style="flex:1;padding:8px 0;border:0;border-radius:6px;cursor:pointer;font:600 13px system-ui,sans-serif;background:#2e7d32;color:#fff">Keep</button>'
         + '<button type="button" style="flex:1;padding:8px 0;border:0;border-radius:6px;cursor:pointer;font:600 13px system-ui,sans-serif;background:#f2555a;color:#fff">Stop</button>'
         + '</div>';
-      document.body.appendChild(el);
+      attachOverlay(el);
       promptEl = el;
       var label = el.firstChild;
       function answer(a) {
@@ -364,14 +449,25 @@
       tick();
       promptTimer = setInterval(tick, 100);
     }
+    document.addEventListener('fullscreenchange', function () {
+      if (overlayEl) attachOverlay(overlayEl);
+      if (promptEl) attachOverlay(promptEl);
+      // NOTE: entering fullscreen mid-play deliberately does NOT start a
+      // recording (fullscreen-only gate = playback must *start* while
+      // fullscreen; pause + play again in fullscreen to record).
+    });
     function commandVideo(msg) {
       var found = null;
-      known.forEach(function (entry, video) { if (!found && entry.id === msg.videoId) found = video; });
+      var foundEntry = null;
+      known.forEach(function (entry, video) { if (!found && entry.id === msg.videoId) { found = video; foundEntry = entry; } });
       if (!found) return;
       try {
         if (msg.action === 'PLAY_VIDEO') {
-          var p = found.play();
-          if (p && p.catch) p.catch(function () {});
+          if (foundEntry && foundEntry.hold && foundEntry._releaseHold) foundEntry._releaseHold();
+          else {
+            var p = found.play();
+            if (p && p.catch) p.catch(function () {});
+          }
         } else if (msg.action === 'PAUSE_VIDEO') {
           found.pause();
         }
@@ -457,6 +553,6 @@
     }
   }
 
-  globalThis.ObsAutoWatcher = { classifyVideo: classifyVideo, parseAdRemaining: parseAdRemaining, gateEvent: gateEvent, endReached: endReached, effDuration: effDuration, loopWrapped: loopWrapped, isStallPause: isStallPause, promptAnswerMsg: promptAnswerMsg, init: init };
+  globalThis.ObsAutoWatcher = { classifyVideo: classifyVideo, parseAdRemaining: parseAdRemaining, gateEvent: gateEvent, endReached: endReached, effDuration: effDuration, loopWrapped: loopWrapped, isStallPause: isStallPause, promptAnswerMsg: promptAnswerMsg, holdCancelMsg: holdCancelMsg, init: init };
   if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.sendMessage) init();
 })();
